@@ -1,0 +1,187 @@
+{
+  "old_pi5_count": 41,
+  "backup_dir": "/media/fff2025/54C5-87DF/PI5_BACKUP_2026-11-06_V31",
+  "old_pi5_files": {
+    "bcm2712-rpi-5-b.dtb": {
+      "size": 78744,
+      "is_dir": false
+    },
+    "bcm2712-d-rpi-5-b.dtb": {
+      "size": 78740,
+      "is_dir": false
+    },
+    "bcm2712d0-rpi-5-b.dtb": {
+      "size": 78748,
+      "is_dir": false
+    },
+    "overlays": {
+      "size": 31744,
+      "is_dir": true
+    },
+    "frf-pi5-emu68-sysinfo-v06.img": {
+      "size": 7503872,
+      "is_dir": false
+    },
+    "EMU68LOG.TXT": {
+      "size": 1048576,
+      "is_dir": false
+    },
+    "config.txt": {
+      "size": 803,
+      "is_dir": false
+    },
+    "PRIVATE_FRF_PI5_EMU68_AGA119_SYSINFO_MEDIA.bin": {
+      "size": 1953792,
+      "is_dir": false
+    },
+    "DO_NOT_PUBLISH_PRIVATE_MEDIA.txt": {
+      "size": 239,
+      "is_dir": false
+    },
+    "manifest.json": {
+      "size": 1934,
+      "is_dir": false
+    },
+    "README_v06.md": {
+      "size": 4097,
+      "is_dir": false
+    },
+    "SHA256SUMS": {
+      "size": 721,
+      "is_dir": false
+    },
+    "frf-pi5-emu68-ikplus-v28.img": {
+      "size": 10625024,
+      "is_dir": false
+    },
+    "README_v07.md": {
+      "size": 3386,
+      "is_dir": false
+    },
+    "config-v07-rollback.txt": {
+      "size": 809,
+      "is_dir": false
+    },
+    "PRIVATE_FRF_PI5_EMU68_AGA119_IKPLUS_MEDIA.bin": {
+      "size": 1953792,
+      "is_dir": false
+    },
+    "config-v27-rollback.txt": {
+      "size": 804,
+      "is_dir": false
+    },
+    "config-v17-rollback.txt": {
+      "size": 806,
+      "is_dir": false
+    },
+    "config-v08-rollback.txt": {
+      "size": 799,
+      "is_dir": false
+    },
+    "frf-pi5-emu68-ikplus-v31.img": {
+      "size": 10633216,
+      "is_dir": false
+    },
+    "config-v09-rollback.txt": {
+      "size": 799,
+      "is_dir": false
+    },
+    "ACTIVE_VERSION.txt": {
+      "size": 163,
+      "is_dir": false
+    },
+    "config-v19-rollback.txt": {
+      "size": 812,
+      "is_dir": false
+    },
+    "config-v10-rollback.txt": {
+      "size": 805,
+      "is_dir": false
+    },
+    "config-v28-rollback.txt": {
+      "size": 800,
+      "is_dir": false
+    },
+    "config-v11-rollback.txt": {
+      "size": 811,
+      "is_dir": false
+    },
+    "config-v20-rollback.txt": {
+      "size": 804,
+      "is_dir": false
+    },
+    "config-v12-rollback.txt": {
+      "size": 810,
+      "is_dir": false
+    },
+    "config-v13-rollback.txt": {
+      "size": 821,
+      "is_dir": false
+    },
+    "frf-pi5-emu68-ikplus-v26.img": {
+      "size": 10625024,
+      "is_dir": false
+    },
+    "config-v14-rollback.txt": {
+      "size": 816,
+      "is_dir": false
+    },
+    "config-v25-rollback.txt": {
+      "size": 813,
+      "is_dir": false
+    },
+    "config-v15-rollback.txt": {
+      "size": 820,
+      "is_dir": false
+    },
+    "config-v16-rollback.txt": {
+      "size": 814,
+      "is_dir": false
+    },
+    "config-v21-rollback.txt": {
+      "size": 813,
+      "is_dir": false
+    },
+    "config-v22-rollback.txt": {
+      "size": 813,
+      "is_dir": false
+    },
+    "config-v23-rollback.txt": {
+      "size": 813,
+      "is_dir": false
+    },
+    "config-v24-rollback.txt": {
+      "size": 813,
+      "is_dir": false
+    },
+    "frf-pi5-emu68-ikplus-v27.img": {
+      "size": 10625024,
+      "is_dir": false
+    },
+    "bak": {
+      "size": 1024,
+      "is_dir": true
+    },
+    "config-v26-rollback.txt": {
+      "size": 795,
+      "is_dir": false
+    }
+  },
+  "active_kernel_sha256": "617900b8a1196bb96b5e8e8d76bc59341ab1d68a22ac798a2133504b8e688f9d",
+  "source_kernel_sha256": "617900b8a1196bb96b5e8e8d76bc59341ab1d68a22ac798a2133504b8e688f9d",
+  "boot_bundle_sha256": "6b5a35adb7656a936fd32b5283034e7ccc7aea12fbeb0e16e4f019844d8ad408",
+  "boot_bundle_original_sha256": "6b5a35adb7656a936fd32b5283034e7ccc7aea12fbeb0e16e4f019844d8ad408",
+  "firmware_files": [
+    "kernel8.img",
+    "EMU68AGA_PI4_SYSINFO_BOOT.bin",
+    "start4.elf",
+    "fixup4.dat",
+    "bcm2711-rpi-4-b.dtb",
+    "bcm2711-rpi-cm4.dtb",
+    "LICENCE.broadcom",
+    "bootcode.bin",
+    "config.txt",
+    "cmdline.txt",
+    "ACTIVE_VERSION.txt"
+  ]
+}

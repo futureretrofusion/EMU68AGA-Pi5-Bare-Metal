@@ -1,0 +1,12 @@
+# Architecture-neutral page-table construction exercised under QEMU linux user.
+CROSS ?= aarch64-linux-gnu-
+CC := $(CROSS)gcc
+QEMU ?= qemu-aarch64
+CFLAGS := -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -mgeneral-regs-only -march=armv8-a -std=gnu11 -Wall -Wextra -Werror -I.
+LDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,--build-id=none -Wl,-T,linker.ld
+.PHONY: test
+build/frf-pi5-layout-test.elf: layout_test_start.S layout_test_main.c mmu.c runtime.c linker.ld
+	@mkdir -p build
+	$(CC) $(CFLAGS) layout_test_start.S layout_test_main.c mmu.c runtime.c $(LDFLAGS) -o $@
+test: build/frf-pi5-layout-test.elf
+	$(QEMU) ./build/frf-pi5-layout-test.elf

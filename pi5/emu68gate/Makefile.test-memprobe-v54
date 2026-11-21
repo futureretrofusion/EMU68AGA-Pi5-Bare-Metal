@@ -1,0 +1,16 @@
+# Real Emu68 AGA 1.119 translator block execution, under QEMU AArch64 BE.
+CROSS ?= aarch64-linux-gnu-
+CC := $(CROSS)gcc
+QEMU ?= qemu-aarch64_be
+DONOR := ../../.donors/emu68-aga119
+JIT_OBJECTS := $(filter-out ../jit/build/cache.o ../jit/build/ExecutionLoop.o,$(wildcard ../jit/build/*.o))
+CFLAGS := -O2 -g -mbig-endian -march=armv8-a+crc -std=gnu11 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-unwind-tables -ffunction-sections -fdata-sections -Wall -Wextra -DPI5_QEMU_HARNESS=1
+LDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,-EB -Wl,-e,_start -Wl,--build-id=none -Wl,--gc-sections
+TARGET := build54/emu68_kickstart_memprobe_be
+.PHONY: all test
+all: $(TARGET)
+$(TARGET): kickstart_memprobe_qemu_v54.c ../jit/tests/full_unit_start.S kickstart_live_capture_v08.S full_unit_stubs_v45.c ../jit/jit_address.c ../jit/jit_sync.c $(JIT_OBJECTS)
+	@mkdir -p build54
+	$(CC) $(CFLAGS) -I../jit -I$(DONOR)/include ../jit/tests/full_unit_start.S kickstart_live_capture_v08.S kickstart_memprobe_qemu_v54.c full_unit_stubs_v45.c ../jit/jit_address.c ../jit/jit_sync.c $(DONOR)/src/md5.c $(LDFLAGS) $(JIT_OBJECTS) -o $@
+test: $(TARGET)
+	$(QEMU) ./$(TARGET)

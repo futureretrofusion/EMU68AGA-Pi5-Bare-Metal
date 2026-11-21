@@ -1,0 +1,25 @@
+# Real Emu68 AGA 1.119 translator block execution, under QEMU AArch64 BE.
+CROSS ?= /home/fff2025/toolchains/armtc-15.3.rel2/arm-gnu-toolchain-15.3.rel2-x86_64-aarch64_be-none-linux-gnu/bin/aarch64_be-none-linux-gnu-
+CC := $(CROSS)gcc
+QEMU ?= qemu-aarch64_be
+DONOR := ../../.donors/emu68-aga119
+JIT_OBJECTS := $(filter-out ../jit_pi5_gcc153/build/cache.o ../jit_pi5_gcc153/build/ExecutionLoop.o ../jit_pi5_gcc153/build/M68k_LINEF.o ../jit_pi5_gcc153/build/M68k_Exception.o,$(wildcard ../jit_pi5_gcc153/build/*.o))
+CFLAGS := -O3 -I. -g0 -mtune=cortex-a76 -fomit-frame-pointer -mno-outline-atomics -mbig-endian -march=armv8-a+crc -std=gnu11 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-unwind-tables -ffunction-sections -fdata-sections -Wall -Wextra -DPI5_QEMU_HARNESS=1
+LDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,-EB -Wl,-e,_start -Wl,--build-id=none -Wl,--gc-sections
+TARGET := build_scanner_pi5real_v83_exception/emu68_kickstart_mainloop_slices_be
+.PHONY: all test
+all: $(TARGET)
+$(TARGET): dev_sdlog/kickstart_exception_helper_v83_qemu.c ../jit/tests/full_unit_start.S kickstart_live_capture_v08.S full_unit_stubs_mainloop_dev.c ../jit/jit_address.c ../jit/jit_sync.c $(JIT_OBJECTS) dev_sdlog/buildfix/M68k_LINEF_safe_v74.o dev_sdlog/buildfix/M68k_Exception_pi5_v83.o build_scanner_pi5real_v83_exception/host_context.o build_scanner_pi5real_v83_exception/host_loop.o native_mainloop_wrap_v61.S
+	@mkdir -p build_scanner_pi5real_v83_exception
+	$(CC) $(CFLAGS) -I../jit -I$(DONOR)/include ../jit/tests/full_unit_start.S kickstart_live_capture_v08.S native_mainloop_wrap_v61.S dev_sdlog/kickstart_exception_helper_v83_qemu.c full_unit_stubs_mainloop_dev.c ../jit/jit_address.c ../jit/jit_sync.c $(DONOR)/src/md5.c $(LDFLAGS) $(JIT_OBJECTS) dev_sdlog/buildfix/M68k_LINEF_safe_v74.o dev_sdlog/buildfix/M68k_Exception_pi5_v83.o build_scanner_pi5real_v83_exception/host_context.o build_scanner_pi5real_v83_exception/host_loop.o -o $@
+test: $(TARGET)
+	$(QEMU) ./$(TARGET)
+
+NATIVE_FIXED_GPRS := -ffixed-x12 -ffixed-x18 -ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 -ffixed-x13 -ffixed-x14 -ffixed-x15 -ffixed-x16 -ffixed-x17 -ffixed-x27 -ffixed-x28 -ffixed-x29
+NATIVE_FIXED_SIMD := -ffixed-q19 -ffixed-q20 -ffixed-q21 -ffixed-q22 -ffixed-q23 -ffixed-q24 -ffixed-q25 -ffixed-q26
+build_scanner_pi5real_v83_exception/host_context.o: be_native_context_v58.c
+	@mkdir -p build_scanner_pi5real_v83_exception
+	$(CC) $(CFLAGS) $(NATIVE_FIXED_GPRS) $(NATIVE_FIXED_SIMD) -I../jit -I$(DONOR)/include -c $< -o $@
+build_scanner_pi5real_v83_exception/host_loop.o: dev_sdlog/ExecutionLoop_v75_host.c
+	@mkdir -p build_scanner_pi5real_v83_exception
+	$(CC) $(CFLAGS) -fomit-frame-pointer -fno-optimize-sibling-calls $(NATIVE_FIXED_GPRS) $(NATIVE_FIXED_SIMD) -DPI5_NATIVE_SLICES=1 -I../jit -I$(DONOR)/include -c $< -o $@

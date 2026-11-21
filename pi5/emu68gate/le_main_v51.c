@@ -1,0 +1,558 @@
+/* SPDX-License-Identifier: MIT
+ * Raspberry Pi 5, native Emu68 BE JIT gate, HDMI-only preflight.
+ * This does NOT run an E-UAE interpreter or claim Kickstart/ADF boot.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include "../hwtest/display.h"
+#include "../hwtest/mmu.h"
+#include "../boot/uart.h"
+#include "kick_fdt.h"
+
+extern char __be_payload_start[],__be_payload_end[],__image_end[];
+extern int pi5_be_gate_call(uintptr_t entry,uint8_t *result,uintptr_t rom_pa,uint32_t rom_len);
+static uint8_t be_result[1024] __attribute__((aligned(4096)));
+/* Always produce full text diagnostics over the Pi 5 debug UART,
+ * regardless of whether the HDMI framebuffer is operational.
+ * On-screen display remains a summarized console.
+ * UART: BCM2712 debug header PL011, firmware-configured baud.
+ */
+static int serial=1;
+extern int pi5_sdlog_init(void);
+extern uint32_t pi5_sdlog_error(void);
+extern uint32_t pi5_sdlog_host_version(void);
+extern uint32_t pi5_sdlog_clock(void);
+extern uint32_t pi5_sdlog_phase(void);
+extern uint32_t pi5_sdlog_present(void);
+extern uint32_t pi5_sdlog_irq(void);
+extern int pi5_sdlog_record(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+/* Guard every SD controller call. Synchronous aborts recover to Stage 9. */
+volatile uint32_t pi5_sd_guard_active,pi5_sd_guard_fault;
+volatile uintptr_t pi5_sd_guard_sp;
+volatile uint64_t pi5_sd_guard_esr,pi5_sd_guard_far,pi5_sd_guard_elr;
+extern int pi5_sd_guard_invoke(uintptr_t fn,const uint64_t args[5]);
+static int safe_sd_init(void) {
+    const uint64_t args[5]={0,0,0,0,0};
+    return pi5_sd_guard_invoke((uintptr_t)&pi5_sdlog_init,args);
+}
+static int safe_sd_record(uint32_t slice,uint32_t pc,uint32_t insns,
+                          uint32_t frames,uint32_t error) {
+    const uint64_t args[5]={slice,pc,insns,frames,error};
+    return pi5_sd_guard_invoke((uintptr_t)&pi5_sdlog_record,args);
+}
+
+extern uint32_t pi5_sdlog_count(void);
+extern int pi5_sdlog_record(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
+
+static uint32_t be32wire(const uint8_t *data);
+static uint64_t log_seq;
+static void log_raw(const char *s) {if(serial)pi5_uart_write(s);}
+static void log_header(const char *kind) {
+    log_raw("FRFLOG19 ");
+    pi5_uart_hex64(++log_seq);
+    log_raw(" ");
+    log_raw(kind);
+    log_raw(" ");
+}
+static void log_pair(const char *name,uint64_t value) {
+    log_header("VALUE");
+    log_raw(name);
+    log_raw("=");
+    pi5_uart_hex64(value);
+    log_raw("\n");
+}
+extern void pi5_hdmi_live_hud(uint32_t slice,uint32_t pc,
+    uint32_t insns,uint32_t frames,uint32_t code);
+extern int pi5_hdmi_present_aga(const void *pixels,uint32_t phys);
+
+static void log_status(const uint8_t *r,int rc,uint32_t slice) {
+    log_header("SLICE");
+    log_raw("index=");pi5_uart_hex64(slice);
+    log_raw(" return=");pi5_uart_hex64((uint64_t)(uint32_t)rc);
+    log_raw(" phase=");pi5_uart_hex64(r[10]);
+    log_raw(" exact_error=");pi5_uart_hex64(r[15]);
+    log_raw(" live_error=");pi5_uart_hex64(r[89]);
+    log_raw(" live_marker=");pi5_uart_hex64(r[88]);
+    log_raw(" guest_pc=");pi5_uart_hex64(be32wire(r+92u));
+    log_raw(" guest_insns=");pi5_uart_hex64(be32wire(r+96u));
+    log_raw(" live_slices=");pi5_uart_hex64(be32wire(r+100u));
+    log_raw(" old_pc=");pi5_uart_hex64(be32wire(r+104u));
+    log_raw(" last_pc=");pi5_uart_hex64(be32wire(r+108u));
+    log_raw(" aga_frames=");pi5_uart_hex64(be32wire(r+112u));
+    log_raw(" jit_bytes=");pi5_uart_hex64(be32wire(r+116u));
+    log_raw(" cache_recycles=");pi5_uart_hex64(be32wire(r+120u));
+    log_raw(" native_exit_reason=");pi5_uart_hex64(r[86]);
+    log_raw(" guest_stop_count=");pi5_uart_hex64(r[87]);
+    log_raw("\n");
+}
+static void log_be_diagnostics(const uint8_t *r,int rc) {
+    log_header("BE_REPORT");
+    log_raw("return=");pi5_uart_hex64((uint64_t)(uint32_t)rc);
+    log_raw(" phase=");pi5_uart_hex64(r[10]);
+    log_raw(" subcode=");pi5_uart_hex64(r[11]);
+    log_raw(" exact_error=");pi5_uart_hex64(r[15]);
+    log_raw(" 68k_opcodes=");pi5_uart_hex64(r[12]);
+    log_raw(" arm_opcodes=");pi5_uart_hex64(r[13]);
+    log_raw(" unsupported=");pi5_uart_hex64(r[14]);
+    log_raw(" kick_phase=");pi5_uart_hex64(r[40]);
+    log_raw(" kick_pc=");pi5_uart_hex64(be32wire(r+44u));
+    log_raw(" kick_next_pc=");pi5_uart_hex64(be32wire(r+48u));
+    log_raw(" kick_a7=");pi5_uart_hex64(be32wire(r+52u));
+    log_raw(" kick_insns=");pi5_uart_hex64(be32wire(r+56u));
+    log_raw(" aga_phase=");pi5_uart_hex64(r[64]);
+    log_raw(" df0=");pi5_uart_hex64(r[65]);
+    log_raw(" aga_frames=");pi5_uart_hex64(r[66]);
+    log_raw(" mouse=");pi5_uart_hex64(r[68]);
+    log_raw(" dma=");pi5_uart_hex64(r[80]);
+    log_raw("\n");
+    if(rc==0xee || r[10]==0xee) {
+        log_pair("BE_ESR",be32wire(r+100u));
+        log_pair("BE_FAR",be32wire(r+104u));
+        log_pair("BE_ELR",be32wire(r+108u));
+    }
+}
+
+/* This is a PRIVATE user-provided combined E0+F8 Kickstart 1MiB ROM.
+ * The CRC gates the physical firmware bytes to the known owned local file
+ * without publishing or embedding its copyrighted contents in the ELF.
+ */
+#define BUNDLE_PHYSICAL UINT64_C(0x01000000)
+#define BUNDLE_BYTES UINT64_C(1953792)
+#define ROM_PHYSICAL UINT64_C(0x01001000)
+#define ADF_PHYSICAL UINT64_C(0x01101000)
+#define ADF_BYTES UINT32_C(901120)
+#define ADF_CRC UINT32_C(0x0df619e4)
+#define ROM_BYTES UINT32_C(0x00100000)
+#define ROM_CRC UINT32_C(0x9c3ccd2e)
+static uint32_t crc32_rom(const volatile uint8_t *src,uint32_t bytes){
+    uint32_t crc=UINT32_C(0xffffffff);
+    for(uint32_t i=0;i<bytes;i++){
+        crc^=src[i];
+        for(unsigned b=0;b<8u;b++)
+            crc=(crc>>1) ^ ((crc&1u)?UINT32_C(0xedb88320):0u);
+    }
+    return crc^UINT32_C(0xffffffff);
+}
+static uint32_t read_be32(const volatile uint8_t *p){
+    return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|
+           ((uint32_t)p[2]<<8)|p[3];
+}
+static uint32_t be32wire(const uint8_t *data) {
+    return ((uint32_t)data[0]<<24)|((uint32_t)data[1]<<16)|
+           ((uint32_t)data[2]<<8)|data[3];
+}
+static uint64_t be64wire(const uint8_t *p) {
+    return ((uint64_t)be32wire(p)<<32)|be32wire(p+4);
+}
+static void hex(const char *name,uint64_t value);
+static uint16_t be16wire(const uint8_t *b) {
+    return (uint16_t)(((uint16_t)b[0]<<8)|b[1]);
+}
+/* A single 720p page of photo-critical evidence; full snapshot over UART. */
+static void pi5_print_extended_fault(const uint8_t *b) {
+    hex("FRF BUILD",0x51u);
+    hex("68K LIVE PC",be64wire(b+320u));
+    const uint32_t jit_valid=be32wire(b+676u);
+    const uint32_t rom_valid=be32wire(b+712u);
+    if(rom_valid) {
+        hex("68K OPCODE 0",be16wire(b+680u));
+        hex("68K OPCODE 1",be16wire(b+682u));
+    } else hex("ROM SNAPSHOT INVALID",0u);
+    if(jit_valid) {
+        /* BE physical uint32 load != A64 little-endian instruction
+         * encoding. Decode the actual fetched instruction by swapping
+         * byte order; v48's displayed 0x14008012 is actually the
+         * A64 opcode 0x12800014 (MOV W20,#-1), NOT a B +0x20048.
+         */
+        const uint32_t raw=be32wire(b+672u);
+        const uint32_t ins=__builtin_bswap32(raw);
+        const unsigned rn=(ins>>5)&31u;
+        const unsigned rt=ins&31u;
+        hex("ARM MEMORY BE",raw);
+        hex("ARM BACKING LE",ins);
+        /* An all-zero backing snapshot doesn't identify the fetched
+         * instruction. Do not label its RN/RT as real registers.
+         */
+        if(ins!=0u) {
+            hex("ARM RN INDEX",rn);
+            hex("ARM RN VALUE",rn==31u?be64wire(b+632u):
+                be64wire(b+384u+8u*rn));
+            hex("ARM RT INDEX",rt);
+        }
+        for(unsigned i=0;i<9u;i++) {
+            log_header("JIT_WORD");
+            pi5_uart_hex64(i);
+            log_raw("=");
+            pi5_uart_hex64(be32wire(b+640u+4u*i));
+            log_raw("\n");
+        }
+    } else hex("JIT SNAPSHOT INVALID",0u);
+    hex("SCTLR FULL 64",be64wire(b+160u));
+    hex("L2 CHIP PHYS",be64wire(b+752u));
+    hex("CHIP AT PAR",be64wire(b+784u));
+    hex("JIT RX PAR",be64wire(b+792u));
+    hex("FAR WRITE PAR",be64wire(b+816u));
+    hex("FAR READ PAR",be64wire(b+824u));
+    hex("GUEST A3 X16",be64wire(b+832u));
+    hex("GUEST D0 X19",be64wire(b+840u));
+    hex("FAR L2 ENTRY",be64wire(b+848u));
+    hex("JIT RETRIES",be64wire(b+800u));
+    hex("RETRY ELR",be64wire(b+808u));
+    hex("ESR EC CLASS",((be64wire(b+144u)>>26)&63u));
+    hex("TCR LIVE",be64wire(b+768u));
+    hex("L1 ROOT ENTRY",be64wire(b+744u));
+    hex("TTBR0 LIVE",be64wire(b+728u));
+    hex("ESR FULL 64",be64wire(b+144u));
+    hex("FAR FULL 64",be64wire(b+136u));
+    hex("ELR FULL 64",be64wire(b+128u));
+    for(unsigned i=0;i<16u;i++) {
+        if(!rom_valid)break;
+        log_header("68K_ROM_WORD");
+        pi5_uart_hex64(i);
+        log_raw("=");
+        pi5_uart_hex64(be16wire(b+680u+2u*i));
+        log_raw("\n");
+    }
+    for(unsigned i=0;i<31u;i++) {
+        log_header("ARM_GPR");
+        pi5_uart_hex64(i);
+        log_raw("=");
+        pi5_uart_hex64(be64wire(b+384u+8u*i));
+        log_raw("\n");
+    }
+    log_pair("ARM_SP",be64wire(b+632u));
+    log_pair("68K_LIVE_A0",be64wire(b+328u));
+    log_pair("68K_LIVE_D1",be64wire(b+240u));
+    log_pair("68K_LIVE_D5",be64wire(b+272u));
+    log_pair("SPSR_FULL_64",be64wire(b+152u));
+}
+
+static void say(const char *s){
+    pi5_hdmi_line(s);
+    log_header("TEXT");log_raw(s);log_raw("\n");
+}
+static void hex(const char *name,uint64_t value) {
+    pi5_hdmi_hex(name,value);
+    log_pair(name,value);
+}
+static __attribute__((noreturn)) void park(void){
+    for(;;) __asm__ volatile("wfe":::"memory");
+}
+static __attribute__((noreturn)) void fail(const char *s){
+    pi5_hdmi_failed();
+    say(s);park();
+}
+__attribute__((noreturn))
+void pi5_hw_exception_report(uint64_t esr,uint64_t far,
+                             uint64_t elr,uint64_t spsr){
+    pi5_hdmi_failed();
+    say("FAIL: EMU68 PI5 EARLY EL1 EXCEPTION");
+    hex("ESR",esr);hex("FAR",far);hex("ELR",elr);hex("SPSR",spsr);
+    park();
+}
+__attribute__((noreturn))
+void pi5_hw_main(uint64_t dtb){
+    const int screen=pi5_hdmi_init()==0;
+    /* v0.19 logger: never silence UART simply because HDMI works. */
+    serial=1;
+    log_raw("FRFLOG19 BEGIN native-emu68 pi5 aga119\n");
+    log_pair("HDMI_AVAILABLE",(uint64_t)screen);
+    pi5_hdmi_stage(1u);
+    say("FRF PI5 EMU68+AGA119 SYSINFO V0.51 CIA MIRROR/OVL TEST");
+    say("NOT E-UAE / NOT A SOFTWARE INTERPRETER");
+    say("PRIVATE SYSINFO ADF + NATIVE EMU68 CHIPSET TEST");
+    hex("FIRMWARE DEVICE TREE",dtb);
+    hex("CURRENTEL",pi5_hw_read_currentel());
+    if(pi5_hw_enter_el1()!=0)
+        fail("FAIL: EL1 HANDOFF");
+    pi5_hdmi_stage(2u);
+    if(pi5_hw_read_sctlr()&1u)
+        fail("FAIL: LE MMU MUST BE OFF BEFORE BE");
+    uint64_t mmfr0;
+    __asm__ volatile("mrs %0,id_aa64mmfr0_el1":"=r"(mmfr0));
+    hex("ID_AA64MMFR0_EL1",mmfr0);
+    /* ARMv8 ID_AA64MMFR0_EL1.BigEnd bitfield [11:8] advertises EL1 BE. */
+    if(((mmfr0>>8)&15u)==0u)
+        fail("FAIL: CPU DID NOT ADVERTISE BIG ENDIAN");
+    pi5_hdmi_stage(4u);
+    uintptr_t start=(uintptr_t)__be_payload_start;
+    uintptr_t finish=(uintptr_t)__be_payload_end;
+    hex("EMU68 BE PAYLOAD",start);
+    hex("EMU68 BE PAYLOAD END",finish);
+    if(start!=UINT64_C(0x400000) || finish<=start ||
+       finish>UINT64_C(0xc00000) ||
+       (uintptr_t)__image_end>=UINT64_C(0x1000000))
+        fail("FAIL: EMU68 PAYLOAD LAYOUT");
+    if(screen) {
+        const struct pi5_hdmi_fb *fb=pi5_hdmi_state();
+        uint64_t f0=(uint64_t)fb->phys,f1=f0+fb->size;
+        uint64_t im0=UINT64_C(0x80000),im1=(uintptr_t)__image_end;
+        if(f1<=f0 || (f0<im1 && f1>im0))
+            fail("FAIL: FIRMWARE FB OVERLAPS EMU68 IMAGE");
+    }
+    /* Firmware must preload the private ROM at PA 16MiB and advertise
+     * precisely that region via FDT /chosen; no guess, no Pi3/Pi4 SD IO.
+     * Never read arbitrary physical pointers without FDT/range checks.
+     */
+    if(dtb<UINT64_C(0x00010000) || dtb>=UINT64_C(0x40000000) ||
+       (dtb&3u)) fail("FAIL: INVALID FDT POINTER");
+    uint64_t rom_start=0u,rom_end=0u;
+    const int fdt_error=pi5_fdt_initrd((const void*)(uintptr_t)dtb,
+                                      &rom_start,&rom_end);
+    if(fdt_error!=0) {
+        hex("FDT ERROR",(uint64_t)(int64_t)fdt_error);
+        fail("FAIL: FIRMWARE KICKSTART INITRD MISSING");
+    }
+    hex("KICKSTART ROM PA",rom_start);
+    hex("KICKSTART ROM END",rom_end);
+    if(rom_start!=BUNDLE_PHYSICAL || rom_end!=BUNDLE_PHYSICAL+BUNDLE_BYTES)
+        fail("FAIL: KICKSTART ROM PHYSICAL RANGE");
+    if(screen) {
+        const struct pi5_hdmi_fb *fb=pi5_hdmi_state();
+        uint64_t begin=fb->phys,finish_fb=begin+fb->size;
+        if(finish_fb<=begin ||
+           (begin<rom_end && finish_fb>rom_start) ||
+           (begin<UINT64_C(0x03000000) &&
+            finish_fb>UINT64_C(0x02000000)))
+            fail("FAIL: HDMI FB OVERLAPS MEDIA/CHIP/HEAP");
+    }
+    const volatile uint8_t *bundle=(const volatile uint8_t*)(uintptr_t)BUNDLE_PHYSICAL;
+    static const uint8_t magic[8]={'F','R','F','5','A','G','A','1'};
+    for(unsigned i=0;i<8u;i++)
+        if(bundle[i]!=magic[i])fail("FAIL: BUNDLE MAGIC");
+    /* Firmware bundle header fields are LITTLE endian and read as bytes;
+     * this LE frontend must never parse a C struct with ABI padding.
+     */
+    if(bundle[8]!=1u || bundle[9]!=0u ||
+       bundle[12]!=0u || bundle[13]!=0x10u ||
+       bundle[20]!=0x2eu || bundle[21]!=0xcdu ||
+       bundle[22]!=0x3cu || bundle[23]!=0x9cu)
+        fail("FAIL: BUNDLE VERSION/OFFSET/CRC HEADER");
+    const volatile uint8_t *rom=(const volatile uint8_t*)(uintptr_t)ROM_PHYSICAL;
+    const volatile uint8_t *adf=(const volatile uint8_t*)(uintptr_t)ADF_PHYSICAL;
+    const uint32_t crc=crc32_rom(rom,ROM_BYTES);
+    hex("KICKSTART 1MB CRC32",crc);
+    if(crc!=ROM_CRC) fail("FAIL: KICKSTART CONTENTS DO NOT MATCH");
+    if(bundle[24]!=0u || bundle[25]!=0x10u || bundle[26]!=0x10u ||
+       bundle[28]!=0u || bundle[29]!=0xc0u || bundle[30]!=0x0du ||
+       bundle[32]!=0xe4u || bundle[33]!=0x19u ||
+       bundle[34]!=0xf6u || bundle[35]!=0x0du)
+        fail("FAIL: SYSINFO ADF OFFSET/LENGTH HEADER");
+    const uint32_t adf_crc=crc32_rom(adf,ADF_BYTES);
+    hex("SYSINFO ADF CRC32",adf_crc);
+    if(adf_crc!=ADF_CRC ||
+       adf[0]!='D'||adf[1]!='O'||adf[2]!='S'||adf[3]!=0u ||
+       read_be32(adf+(880u*512u))!=2u)
+        fail("FAIL: SYSINFO ADF VALIDATION");
+    if(read_be32(rom)!=UINT32_C(0x11144ef9) ||
+       read_be32(rom+0x80000u)!=UINT32_C(0x11144ef9) ||
+       read_be32(rom+0x80004u)!=UINT32_C(0x00f800d2))
+        fail("FAIL: E0/F8 KICKSTART HEADER/RESET");
+    hex("KICKSTART 68K RESET PC",read_be32(rom+0x80004u));
+    say("PASS: PRIVATE KICKSTART ROM 1MB E0/F8");
+    say("PASS: REAL SYSINFO ADF 880KB PRELOADED");
+    for(unsigned i=0;i<sizeof(be_result);i++)be_result[i]=0;
+    /* v0.17: real Emu68 JIT + Kickstart first LEA + original AGA core.
+     * v0.16 established that BE MMU/Chip RAM accesses work on Pi5.
+     * Nonzero switch selects the previously implemented real JIT path.
+     */
+    be_result[127]=1u;
+    /* Emu68's generated ARM64 JIT uses SIMD v19/v20 for 68K flags,
+     * so FP/SIMD register access must be enabled at EL1.
+     */
+    uint64_t cpacr;
+    __asm__ volatile("mrs %0,cpacr_el1":"=r"(cpacr));
+    cpacr|=UINT64_C(3)<<20;
+    __asm__ volatile("msr cpacr_el1,%0\nisb"::"r"(cpacr):"memory");
+    say("BE GATE: SWITCH MMU OFF -> BE, BUILD BE MMU");
+    say("EMU68: NATIVE JIT THEN REAL KICKSTART LEA");
+    pi5_hdmi_stage(6u);
+    /* BE entry at exactly 0x400000; payload initializes its own stack.
+     * Assembly flips EE without ever interpreting an LE table as BE.
+     */
+    int status=pi5_be_gate_call(start,be_result,ROM_PHYSICAL,ROM_BYTES);
+    log_be_diagnostics(be_result,status);
+    if(status==0 && be_result[0]=='B' && be_result[1]=='E' &&
+       be_result[2]=='M' && be_result[3]=='O' && be_result[10]==0x63u) {
+        pi5_hdmi_stage(7u);
+        say("PASS: BE MMU + CHIP RAM + SHARED CIA MAP");
+        say("PASS: MMU-ONLY DISABLED + LE RETURN");
+        park();
+    }
+    hex("EMU68 BE RETURN", (uint64_t)(unsigned)status);
+    hex("EMU68 PHASE",be_result[10]);
+    if(status==0xee || be_result[10]==0xee) {
+            pi5_print_extended_fault(be_result);
+        fail("FAIL: BE MMU EXCEPTION - ESR/FAR/ELR ABOVE");
+    }
+    hex("EMU68 MMU SUBCODE",be_result[11]);
+    hex("EMU68 68K OPCODES",be_result[12]);
+    hex("EMU68 ARM OPCODES",be_result[13]);
+    hex("EMU68 UNSUPPORTED CALLS",be_result[14]);
+    hex("EMU68 EXACT ERROR",be_result[15]);
+    hex("EMU68 COMPLETE MARKER",(uint64_t)(be_result[8]));
+    hex("EMU68 GUEST D0",be32wire(be_result+16u));
+    hex("EMU68 GUEST D1",be32wire(be_result+20u));
+    hex("EMU68 GUEST PC",be32wire(be_result+24u));
+    hex("EMU68 GUEST SR",be32wire(be_result+28u));
+    hex("EMU68 GUEST INSN COUNT",be32wire(be_result+32u));
+    hex("KICKSTART ROM PHASE",be_result[40]);
+    hex("KICKSTART 68K OPCODES",be_result[41]);
+    hex("KICKSTART ARM OPCODES",be_result[42]);
+    hex("KICKSTART FIRST PC",be32wire(be_result+44u));
+    hex("KICKSTART NEXT PC",be32wire(be_result+48u));
+    hex("KICKSTART A7",be32wire(be_result+52u));
+    hex("KICKSTART INSNS",be32wire(be_result+56u));
+    hex("KICKSTART COMPLETE MARKER",be_result[60]);
+    hex("AGA119 CORE PHASE",be_result[64]);
+    hex("AGA119 SYSINFO DF0",be_result[65]);
+    hex("AGA119 FRAMES",be_result[66]);
+    hex("AGA119 IRQ IPL",be_result[67]);
+    hex("MOUSE HID REPORTS",be_result[68]);
+    hex("MOUSE JOY0DAT",be32wire(be_result+72u));
+    hex("AGA119 CHIP RAM BYTES",be32wire(be_result+76u));
+    hex("IKPLUS PAULA DF0 DMA",be_result[80]);
+    if(status!=0 || be_result[0]!='B' || be_result[1]!='E' ||
+       be_result[2]!='M' || be_result[3]!='T' ||
+       be_result[4]!='J' || be_result[5]!='C' ||
+       be_result[6]!='6' || be_result[7]!='9' ||
+       be_result[8]!='P' || be_result[40]!=6u ||
+       be_result[41]!=1u || be_result[42]==0u ||
+       be32wire(be_result+44u)!=UINT32_C(0x00f800d2) ||
+       be32wire(be_result+48u)!=UINT32_C(0x00f800d6) ||
+       be32wire(be_result+52u)!=UINT32_C(0x00000400) ||
+       be32wire(be_result+56u)!=1u || be_result[60]!='K' || be_result[64]!=6u ||
+       be_result[65]!=1u || be_result[66]==0u ||
+       be32wire(be_result+76u)!=0x200000u || be_result[80]!=1u)
+        {
+            hex("FAILED JIT EXACT CODE",(uint64_t)(unsigned)status);
+            fail("FAIL: NATIVE EMU68 AGA119 IKPLUS V0.41 JIT GLOBAL ICACHE INVALIDATION AB TEST");
+        }
+    pi5_hdmi_stage(9u);
+    hex("REAL EMU68 MAINLOOP LINK",be_result[84]);
+    hex("REAL EMU68 MAINLOOP EXEC",be_result[85]);
+    say("PASS: EMU68 1.119 AARCH64 BE TRANSLATOR");
+    say("PASS: REAL JIT 68K D0=6 D1=9 PC+8");
+    say("PASS: MMU-OFF BE/LE TRANSITION + JIT CRC");
+    say("PASS: KICKSTART ROM F800D2 JIT -> F800D6");
+    say("PASS: REAL KICKSTART FIRST LEA A7=0400");
+    say("PASS: ORIGINAL AGA119 CORE + SYSINFO DF0");
+    say("PASS: MOUSE HID -> AMIGA INPUT ROUTE");
+    say("GATED: RP1 USB HOST, FULL CIA AND RESET LOOP");
+    say("THIS IS ROM EXECUTION, NOT WORKBENCH YET");
+    say("NO E-UAE CPU USED IN THIS BOOT IMAGE");
+    say("PI5 68K STOP YIELDS TO AGA; NO WFI DEADLOCK");
+    say("AGA PACED BY CNTVCT (PAL HORIZONTAL RATE)");
+    say("NO SERIAL CABLE REQUIRED");
+    /* SDHCI PIO disk logger has no proven Pi5 read path (phase 8).
+     * Do not reset the live SD controller or waste boot time on that
+     * hardware experiment. The priority is native Emu68/AGA operation.
+     * No serial cable is needed: real 68K PC, instruction and AGA counters
+     * are rendered to the HDMI framebuffer by the BE CPU.
+     */
+    int sdlog_ok=0;
+    say("FRF PI5 v0.51 - CIA MIRROR AND OVL PROBE");
+    say("SD DISK LOGGER UNAVAILABLE - NATIVE CPU FIRST");
+    pi5_hdmi_stage(9u);
+    /* Enter Emu68's BE execution domain once; AGA runs cooperatively
+     * there and renders into a framebuffer alias. The old call/flush/
+     * return diagnostic loop is retained below only as a fault fallback.
+     * An empty framebuffer skips mapping and leaves original diagnostics
+     * intact. Do not alter the Pi 3 working code.
+     */
+    if(screen) {
+        /* BCM2712 MMU-off memory may reject unaligned device accesses.
+         * 'volatile' prevents the compiler combining distinct 32-bit
+         * structure members into a single unaligned 64-bit load.
+         * This was the v0.35 ELR 0x818B0 abort (LDUR X1,[X0,#12]).
+         */
+        const volatile struct pi5_hdmi_fb *f=pi5_hdmi_state();
+        const uint32_t params[5]={
+            (uint32_t)f->phys,f->size,f->pitch,f->width,f->height};
+        for(unsigned j=0;j<5u;j++) {
+            unsigned at=24u+j*4u;
+            be_result[at+0]=(uint8_t)(params[j]>>24);
+            be_result[at+1]=(uint8_t)(params[j]>>16);
+            be_result[at+2]=(uint8_t)(params[j]>>8);
+            be_result[at+3]=(uint8_t)params[j];
+        }
+        be_result[44]=(uint8_t)f->depth;
+        be_result[45]=(uint8_t)f->order;
+        be_result[126]=0x35u;
+        say("EMU68 PI5 PERSISTENT BE CPU/AGA - NO PER-SLICE SWITCH");
+        say("HDMI TOP HEX VALUES: 68K PC / 68K INSNS / AGA FRAMES");
+        const int continuous=pi5_be_gate_call(start,be_result,ROM_PHYSICAL,ROM_BYTES);
+        hex("EMU68 CONTINUOUS EXIT",continuous);
+        if(continuous==0xee || be_result[10]==0xee) {
+            pi5_print_extended_fault(be_result);
+            fail("FAIL: BE NATIVE EXCEPTION - ESR/FAR/ELR ABOVE");
+        }
+        hex("EMU68 LAST PC",be32wire(be_result+92u));
+        hex("EMU68 INSNS",be32wire(be_result+96u));
+        hex("AGA FRAMES",be32wire(be_result+112u));
+        hex("EMU68 BE RET CODE",be_result[89]);
+        fail("FAIL: NATIVE EMU68 CPU RETURNED UNEXPECTEDLY");
+    }
+    uint32_t slice=0;
+    for(;;) {
+        /* Pre-slice breadcrumb. Keep SD writes bounded to once every 8
+         * calls; UART logs remain available for full forensic trace. */
+        if((slice&7u)==0u) {
+            pi5_hdmi_live_hud(slice,be32wire(be_result+92u),
+                              be32wire(be_result+96u),
+                              be32wire(be_result+112u),0xffffffffu);
+            if(sdlog_ok &&
+               safe_sd_record(slice,be32wire(be_result+92u),
+                              be32wire(be_result+96u),
+                              be32wire(be_result+112u),0xffffffffu)!=0)
+                sdlog_ok=0;
+        }
+        int live=pi5_be_gate_call(start,be_result,ROM_PHYSICAL,ROM_BYTES);
+        /* POST marker records actual guest progress. */
+        if((slice&7u)==0u || live) {
+            pi5_hdmi_live_hud(slice,be32wire(be_result+92u),
+                              be32wire(be_result+96u),
+                              be32wire(be_result+112u),(uint32_t)live);
+            log_status(be_result,live,slice);
+            if(sdlog_ok &&
+               safe_sd_record(slice,be32wire(be_result+92u),
+                              be32wire(be_result+96u),
+                              be32wire(be_result+112u),(uint32_t)live)!=0)
+                sdlog_ok=0;
+        }
+        /* New completed AGA frames can now be presented directly from the
+         * BE chipset's physically shared framebuffer in LE HDMI mode.
+         * The framebuffer must contain real bitplane data, not a test
+         * pattern. Refresh only when a newly completed frame exists.
+         */
+        if(!live && be_result[81] && be32wire(be_result+112u)!=0u) {
+            static uint32_t presented_frame=UINT32_C(0xffffffff);
+            const uint32_t completed=be32wire(be_result+112u);
+            if(completed!=presented_frame) {
+                const uint32_t fb_phys=be32wire(be_result+36u);
+                if(pi5_hdmi_present_aga((const void*)(uintptr_t)fb_phys,fb_phys)==0)
+                    presented_frame=completed;
+            }
+        }
+        if(live || be_result[88]!='R') {
+            hex("LIVE ERROR", (uint64_t)(unsigned)live);
+            hex("LIVE GUEST PC",be32wire(be_result+92u));
+            hex("LIVE GUEST INSNS",be32wire(be_result+96u));
+            hex("LIVE LAST PC",be32wire(be_result+108u));
+            hex("SD LOGGER ERROR",pi5_sdlog_error());
+            hex("SD LOG RECORDS",pi5_sdlog_count());
+            log_be_diagnostics(be_result,live);
+            fail("FAIL: REAL 68K RUNTIME OR CHIPSET MMIO");
+        }
+        if((slice++&15u)==0u) {
+            hex("LIVE GUEST PC",be32wire(be_result+92u));
+            hex("LIVE GUEST INSNS",be32wire(be_result+96u));
+            hex("AGA FRAMES",be32wire(be_result+112u));
+            hex("JIT CACHE RECYCLES",be32wire(be_result+120u));
+            hex("NATIVE LOOP EXIT",be_result[86]);
+            hex("GUEST STOP COUNT",be_result[87]);
+            hex("SD LOG PHASE",pi5_sdlog_phase());
+            hex("SD LOG ERROR",pi5_sdlog_error());
+        }
+    }
+}

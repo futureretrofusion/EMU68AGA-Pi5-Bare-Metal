@@ -1,0 +1,45 @@
+
+.section .text
+.global pi5_run_kick_single_block
+.type pi5_run_kick_single_block,%function
+pi5_run_kick_single_block:
+    sub sp,sp,#128
+    stp x18,x19,[sp,#0]
+    stp x20,x21,[sp,#16]
+    stp x22,x23,[sp,#32]
+    stp x24,x25,[sp,#48]
+    stp x26,x27,[sp,#64]
+    stp x28,x29,[sp,#80]
+    str x30,[sp,#96]
+    str x2,[sp,#104]
+    mov x12,x0
+    mov w18,w1
+    movi v19.16b,#0
+    movi v20.16b,#0
+    ldr w19,[x2]
+    ldr w20,[x2,#4]
+    ldr w29,[x2,#24]
+    ldr w3,[x2,#12]
+    ins v19.h[5],w3
+    ldr x3,[x2,#16]
+    ins v20.d[0],x3
+    blr x12
+    ldr x2,[sp,#104]
+    str w19,[x2]
+    str w20,[x2,#4]
+    str w18,[x2,#8]
+    str w29,[x2,#24]
+    umov w3,v19.h[5]
+    str w3,[x2,#12]
+    umov x3,v20.d[0]
+    str x3,[x2,#16]
+    ldr x30,[sp,#96]
+    ldp x28,x29,[sp,#80]
+    ldp x26,x27,[sp,#64]
+    ldp x24,x25,[sp,#48]
+    ldp x22,x23,[sp,#32]
+    ldp x20,x21,[sp,#16]
+    ldp x18,x19,[sp,#0]
+    add sp,sp,#128
+    ret
+.size pi5_run_kick_single_block,.-pi5_run_kick_single_block

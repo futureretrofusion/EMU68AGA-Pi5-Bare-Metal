@@ -1,0 +1,15 @@
+# Test production BE STARTUP ASSEMBLY with exact ARM64 BE C ABI.
+# QEMU AArch64 big-endian userspace; no privileged EL1 transition.
+CROSS ?= aarch64-linux-gnu-
+CC := $(CROSS)gcc
+QEMU ?= qemu-aarch64_be
+FLAGS := -O2 -mbig-endian -march=armv8-a -ffreestanding -fno-builtin -fno-pie -fno-pic -fno-stack-protector -nostdlib -nostartfiles -static -no-pie -Wl,-EB -Wl,--build-id=none
+.PHONY: test
+build07:
+	mkdir -p build07
+build07/old_BE_entry_expected_FAIL: be_start.S test_be_entry_v07.S test_be_entry_target_v07.c | build07
+	$(CC) $(FLAGS) $^ -o $@
+build07/new_BE_entry_expected_PASS: be_start_v07.S test_be_entry_v07.S test_be_entry_target_v07.c | build07
+	$(CC) $(FLAGS) $^ -o $@
+test: build07/old_BE_entry_expected_FAIL build07/new_BE_entry_expected_PASS
+	python3 check_be_entry_v07.py

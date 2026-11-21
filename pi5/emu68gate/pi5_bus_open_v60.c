@@ -1,0 +1,135 @@
+/* SPDX-License-Identifier: MIT
+ * Pi5 genuine EMU68 BE JIT missing-bus access decoder.
+ * Absence of RAM is not physical RAM. This only services data aborts
+ * where the guest addresses 0xC80000..0xDFEFFF, excluding known MMIO.
+ * C00000-C7FFFF is REAL 512KiB slow RAM and is never trapped here.
+ * Unknown instructions, wrong base addresses or access sizes stay fatal.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#define EXEC_VA UINT64_C(0x1020000000)
+#define EXEC_LENGTH UINT64_C(0x200000)
+#define OPEN_START UINT64_C(0x00c80000)
+#define OPEN_END UINT64_C(0x00dff000)
+#define GAYLE_START UINT64_C(0x00da8000)
+#define GAYLE_END UINT64_C(0x00da9000)
+typedef struct { uint64_t pc,far,insn,value,flags; } pi5_bus_record_t;
+volatile uint64_t pi5_bus_accepted_v60;
+volatile uint64_t pi5_bus_last_far_v60;
+volatile uint64_t pi5_bus_last_word_v60;
+volatile uint64_t pi5_bus_last_guest_pc_v60;
+volatile uint64_t pi5_bus_repeat_v60;
+volatile uint64_t pi5_bus_last_attempt_v60;
+static volatile uint64_t pi5_bus_repeat_far_v60;
+static volatile uint64_t pi5_bus_repeat_word_v60;
+volatile pi5_bus_record_t pi5_bus_last16_v60[16];
+
+/* For host tests, this pure decoder must not read arbitrary guest memory.
+ * It receives the actual 32-bit A64 instruction and spilled x0..x30.
+ * All supported encodings have NO base-register writeback.
+ */
+int pi5_bus_decode_v60(uint32_t ins,uint64_t esr,uint64_t far,
+                        uint64_t regs[31],uint64_t *returned) {
+    unsigned ec=(unsigned)((esr>>26)&63u);
+    unsigned dfsc=(unsigned)(esr&63u);
+    if(ec!=0x25u || dfsc!=7u)return 0;
+    if(far<OPEN_START || far>=OPEN_END ||
+       (far>=GAYLE_START && far<GAYLE_END) || (far&1u))return 0;
+    if(!regs)return 0;
+    unsigned rn=(ins>>5)&31u,rt=ins&31u;
+    if(rn==31u)return 0; /* SP base requires separate validated handling */
+    uint32_t unsigned_form=ins & UINT32_C(0xffc00000);
+    uint32_t unscaled_form=ins & UINT32_C(0xffe00c00);
+    unsigned mode=0; /* 1=unsigned imm12 scaled,2=signed imm9 unscaled */
+    unsigned action=0; /* 1=unsigned halfword read,2=signed read,3=write */
+    if(unsigned_form==UINT32_C(0x79400000)) {mode=1;action=1;}
+    else if(unsigned_form==UINT32_C(0x79c00000)){mode=1;action=2;}
+    else if(unsigned_form==UINT32_C(0x79000000)){mode=1;action=3;}
+    else if(unscaled_form==UINT32_C(0x78400000)){mode=2;action=1;}
+    else if(unscaled_form==UINT32_C(0x78c00000)){mode=2;action=2;}
+    else if(unscaled_form==UINT32_C(0x78000000)){mode=2;action=3;}
+    if(!action)return 0;
+    unsigned write=(esr & UINT64_C(0x40))!=0u;
+    if(write!=(action==3u))return 0;
+    int64_t offset;
+    if(mode==1) offset=(int64_t)(((ins>>10)&0xfffu)*2u);
+    else {
+       int32_t imm9=(int32_t)((ins>>12)&511u);
+       if(imm9&256)imm9-=512;
+       offset=imm9;
+    }
+    if((uint64_t)((int64_t)regs[rn]+offset)!=far)return 0;
+    if(action==1u) {
+       if(rt!=31u)regs[rt]=UINT64_C(0x0000ffff);
+       if(returned)*returned=UINT64_C(0x0000ffff);
+    } else if(action==2u) {
+       /* Generated LDRSH/LDURSH writes Wt: sign-extension to 32-bit
+        * and zero-extension of that 32-bit value to X register.
+        */
+       if(rt!=31u)regs[rt]=UINT64_C(0x00000000ffffffff);
+       if(returned)*returned=UINT64_C(0x00000000ffffffff);
+    } else {
+       /* No actual memory is changed for an absent-bus write. */
+       if(returned)*returned=0u;
+    }
+    return 1;
+}
+#ifndef PI5_BUS_HOST_TEST
+static void clean_poc(const volatile void *addr) {
+    __asm__ volatile("dc cvac,%0"::"r"(addr):"memory");
+}
+static void log_cleanup(void) {
+    clean_poc(&pi5_bus_accepted_v60);
+    clean_poc(&pi5_bus_last_far_v60);
+    clean_poc(&pi5_bus_last_word_v60);
+    clean_poc(&pi5_bus_last_guest_pc_v60);
+    clean_poc(&pi5_bus_repeat_v60);
+    clean_poc(&pi5_bus_last_attempt_v60);
+    __asm__ volatile("dsb ish":::"memory");
+}
+/* Called from the BE EL1 data abort vector, after saving all x0..x30.
+ * ES R/FAR/ELR are read before the MMU is altered. This is not called
+ * during normal JIT execution.
+ */
+int pi5_bus_emulate_v60(uint64_t esr,uint64_t far,uint64_t elr,
+                         uint64_t regs[31]) {
+    if(elr<EXEC_VA || elr>=EXEC_VA+EXEC_LENGTH-4u ||
+       !regs || ((esr>>26)&63u)!=0x25u)return 0;
+    uint32_t stored=*(volatile const uint32_t *)(uintptr_t)elr;
+    uint32_t ins=__builtin_bswap32(stored);
+    pi5_bus_last_attempt_v60=ins;
+    clean_poc(&pi5_bus_last_attempt_v60);
+    __asm__ volatile("dsb ish":::"memory");
+    /* The decoder only touches Wt after all guards are satisfied.
+     * Reject an infinite faulting poll, rather than silently spinning.
+     */
+    uint64_t rep=(pi5_bus_repeat_far_v60==far &&
+                  pi5_bus_repeat_word_v60==ins)?
+                 pi5_bus_repeat_v60+1u:1u;
+    if(rep>32u)return 0;
+    uint64_t value=0;
+    if(!pi5_bus_decode_v60(ins,esr,far,regs,&value))return 0;
+    pi5_bus_repeat_far_v60=far;
+    pi5_bus_repeat_word_v60=ins;
+    pi5_bus_repeat_v60=rep;
+    uint64_t n=pi5_bus_accepted_v60;
+    /* Always write ring[(count)&15], so later readout is LAST 16,
+     * not first 16. Flags: lower 8 bits=access size (2),
+     * bit8=WRITE (read otherwise).
+     */
+    {
+        volatile pi5_bus_record_t *record=&pi5_bus_last16_v60[n&15u];
+        record->pc=regs[18];record->far=far;
+        record->insn=ins;record->value=value;
+        record->flags=2u|((esr&64u)?256u:0u);
+        clean_poc(record);
+        clean_poc((const volatile uint8_t*)record+sizeof(*record)-1u);
+    }
+    pi5_bus_accepted_v60=n+1u;
+    pi5_bus_last_far_v60=far;
+    pi5_bus_last_word_v60=ins;
+    pi5_bus_last_guest_pc_v60=regs[18];
+    log_cleanup();
+    return 1;
+}
+#endif

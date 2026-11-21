@@ -1,0 +1,286 @@
+/* SPDX-License-Identifier: MIT
+ * Pi5-only Emu68 1.119 genuine BE AArch64 translation-unit hardware gate.
+ * Uses the actual Emu68 opcode translator, no E-UAE and no fake instruction
+ * engine. An isolated early boot test; NOT yet Kickstart/ADF/AGA boot.
+ *
+ * Firmware -> LE HDMI preflight -> MMU-OFF BE handoff -> BE MMU ->
+ * genuine Emu68 68K MOVEQ/ADDQ JIT -> MMU-OFF return to LE HDMI report.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include "M68k.h"
+#include "cache.h"
+#include "jit_address.h"
+#include "jit_sync.h"
+
+#define GUEST_VA UINT64_C(0x10010000)
+#define WRITER_VA UINT64_C(0x20000000)
+#define EXEC_VA UINT64_C(0x1020000000)
+#define EXEC_OR UINT64_C(0x1000000000)
+#define JIT_BYTES 16384u
+#define PAGE_BYTES 4096u
+
+/* BE payload comprises RO/X code and RW/XN state. The translation tables
+ * MUST be written in BE at EE=1, before enabling stage-1 translation.
+ */
+#define VALID UINT64_C(3)
+#define AF (UINT64_C(1)<<10)
+#define SHARE (UINT64_C(3)<<8)
+#define AP_RO (UINT64_C(2)<<6)
+#define PXN (UINT64_C(1)<<53)
+#define UXN (UINT64_C(1)<<54)
+#define RW_XN (VALID|AF|SHARE|PXN|UXN)
+#define RO_EXEC (VALID|AF|SHARE|AP_RO|UXN)
+#define MASK UINT64_C(0x0000fffffffff000)
+#define L1_IDX(p) (((p)>>30)&511u)
+#define L2_IDX(p) (((p)>>21)&511u)
+#define L3_IDX(p) (((p)>>12)&511u)
+
+static uint64_t l0[512] __attribute__((aligned(4096)));
+static uint64_t l1[512] __attribute__((aligned(4096)));
+static uint64_t l2_lo[512] __attribute__((aligned(4096)));
+static uint64_t l2_rx[512] __attribute__((aligned(4096)));
+static uint64_t l3_le[512] __attribute__((aligned(4096)));
+static uint64_t l3_be[4][512] __attribute__((aligned(4096)));
+static uint64_t l3_src[512] __attribute__((aligned(4096)));
+static uint64_t l3_rw[512] __attribute__((aligned(4096)));
+static uint64_t l3_rx[512] __attribute__((aligned(4096)));
+static uint8_t guest_backing[PAGE_BYTES] __attribute__((aligned(4096)));
+static uint8_t jit_backing[JIT_BYTES] __attribute__((aligned(4096)));
+extern char __be_start[], __be_text_end[], __be_ro_end[], __be_end[];
+static uintptr_t ptr(const void *v) {return (uintptr_t)v;}
+static uint64_t tab(const void *v) {return ((uint64_t)ptr(v)&MASK)|VALID;}
+static uint64_t page(uint64_t pa,uint64_t flags) {return (pa&MASK)|flags;}
+
+static int be_mmu_setup(uintptr_t report_pa) {
+    const uintptr_t start=(uintptr_t)__be_start;
+    const uintptr_t finish=(uintptr_t)__be_end;
+    if(start!=UINT64_C(0x00400000) || finish<=start ||
+       finish>UINT64_C(0x00c00000) ||
+       (ptr(guest_backing)&4095u) || (ptr(jit_backing)&4095u) ||
+       L1_IDX(GUEST_VA)!=0 || L1_IDX(WRITER_VA)!=0 ||
+       L1_IDX(EXEC_VA)==0 || L1_IDX(EXEC_VA)==L1_IDX(WRITER_VA))return 1;
+    l0[0]=tab(l1);
+    l1[0]=tab(l2_lo);
+    l1[L1_IDX(EXEC_VA)]=tab(l2_rx);
+    /* The LE boot image/report is data only during the BE guest test. */
+    l2_lo[0]=tab(l3_le);
+    for(uintptr_t va=UINT64_C(0x80000);va<UINT64_C(0x200000);va+=4096u)
+        l3_le[L3_IDX(va)]=page(va,RW_XN);
+    /* Map only the BE payload's actual pages; W^X code/data separation. */
+    for(uintptr_t va=start;va<finish;va+=4096u) {
+        unsigned seg=(unsigned)((va-start)>>21);
+        if(seg>=4u)return 2;
+        l2_lo[L2_IDX(va)]=tab(l3_be[seg]);
+        const uint64_t flags=va<(uintptr_t)__be_text_end?RO_EXEC:
+                             va<(uintptr_t)__be_ro_end?(RO_EXEC|PXN):RW_XN;
+        l3_be[seg][L3_IDX(va)]=page(va,flags);
+    }
+    /* LE caller's byte-granular result is after the embedded BE image,
+     * not within the 0x80000..2MiB first-stage boot area.
+     * Map ONLY its exact physical 4KiB page as writable nonexecutable.
+     */
+    if(report_pa<finish || report_pa>=UINT64_C(0x00c00000))return 5;
+    const uintptr_t rp=report_pa & ~(uintptr_t)4095;
+    const unsigned rpseg=(unsigned)((rp-start)>>21);
+    if(rpseg>=4u)return 6;
+    if(l2_lo[L2_IDX(rp)]==0u)
+        l2_lo[L2_IDX(rp)]=tab(l3_be[rpseg]);
+    else if(l2_lo[L2_IDX(rp)]!=tab(l3_be[rpseg]))
+        return 7;
+    if(l3_be[rpseg][L3_IDX(rp)]!=0u)return 8;
+    l3_be[rpseg][L3_IDX(rp)]=page(rp,RW_XN);
+    l2_lo[L2_IDX(GUEST_VA)]=tab(l3_src);
+    l3_src[L3_IDX(GUEST_VA)]=page(ptr(guest_backing),RW_XN);
+    l2_lo[L2_IDX(WRITER_VA)]=tab(l3_rw);
+    l2_rx[L2_IDX(EXEC_VA)]=tab(l3_rx);
+    for(unsigned i=0;i<JIT_BYTES/PAGE_BYTES;i++) {
+        l3_rw[L3_IDX(WRITER_VA)+i]=page(ptr(jit_backing)+i*PAGE_BYTES,RW_XN);
+        l3_rx[L3_IDX(EXEC_VA)+i]=page(ptr(jit_backing)+i*PAGE_BYTES,RO_EXEC);
+    }
+    uint64_t pa_range;
+    __asm__ volatile("mrs %0,id_aa64mmfr0_el1":"=r"(pa_range));
+    pa_range&=15u;
+    if(pa_range<2u || pa_range>5u)return 3;
+    /* 48-bit VA, 4KiB TG0, inner-shareable, WB caching, TTBR1 disabled. */
+    const uint64_t tcr=16u|(1u<<8)|(1u<<10)|(3u<<12)|
+                       (1u<<23)|(pa_range<<32);
+    const uint64_t mair=UINT64_C(0x000000ff);
+    __asm__ volatile(
+        "dsb sy\n"
+        "msr mair_el1,%0\n"
+        "msr tcr_el1,%1\n"
+        "msr ttbr0_el1,%2\n"
+        "isb\n"
+        "tlbi vmalle1\n"
+        "dsb ish\n"
+        "isb\n"
+        :: "r"(mair),"r"(tcr),"r"((uint64_t)ptr(l0)):"memory");
+    /* The LE bridge has already switched EL1 and EL0 into BE mode while
+     * the MMU was OFF. The BE-written tables must NOT be reused in LE mode.
+     */
+    uint64_t sctlr;
+    __asm__ volatile("mrs %0,sctlr_el1":"=r"(sctlr));
+    if(!(sctlr&(UINT64_C(1)<<25)))return 4;
+    sctlr|=(UINT64_C(1)<<12)|(UINT64_C(1)<<2)|1u;
+    __asm__ volatile("msr sctlr_el1,%0\nisb"::"r"(sctlr):"memory");
+    return 0;
+}
+
+static void be_mmu_off(void) {
+    uint64_t s;
+    __asm__ volatile("dsb sy\nmrs %0,sctlr_el1":"=r"(s)::"memory");
+    s&=~UINT64_C(1);
+    __asm__ volatile("msr sctlr_el1,%0\nisb\n"
+                     :: "r"(s):"memory");
+    /* Guest/alias MMU mappings are gone; now safe to return to the
+     * assembly trampoline, which flips SCTLR.EE before LE data accesses.
+     */
+}
+static pi5_jit_region_t region;
+static uintptr_t allocated;
+static uint8_t heap[65536] __attribute__((aligned(64)));
+static size_t heap_used;
+static struct M68KState state;
+struct M68KState *__m68k_state=&state;
+void *jit_tlsf=(void*)1;
+void *tlsf=(void*)2;
+int debug_not_implemented;
+static int publish_error;
+extern volatile uint32_t unsupported_test_calls;
+static void report_u32(uint8_t *b,uint32_t value) {
+    b[0]=(uint8_t)(value>>24);
+    b[1]=(uint8_t)(value>>16);
+    b[2]=(uint8_t)(value>>8);
+    b[3]=(uint8_t)value;
+}
+static void clear(void *p,size_t n){uint8_t*b=p;while(n--)*b++=0;}
+void *tlsf_malloc(void *pool,uintptr_t n){
+ (void)pool;
+ n=(n+63u)&~(uintptr_t)63u;
+ if(n>sizeof(heap)-heap_used)return NULL;
+ void *out=heap+heap_used;heap_used+=n;clear(out,n);return out;
+}
+void *tlsf_malloc_aligned(void *pool,uintptr_t n,uintptr_t align){
+ (void)pool;
+ if(align!=64u || n>JIT_BYTES)return NULL;
+ uintptr_t at=(allocated+63u)&~(uintptr_t)63u;
+ if(at<WRITER_VA || at>WRITER_VA+JIT_BYTES ||
+    n>WRITER_VA+JIT_BYTES-at)return NULL;
+ allocated=at+((n+63u)&~(uintptr_t)63u);
+ clear((void*)at,n);return (void*)at;
+}
+void *tlsf_realloc(void *pool,void *p,uintptr_t n){
+ (void)pool;return p&&n<=4096u?p:NULL;
+}
+void tlsf_free(void *pool,void *p){(void)pool;(void)p;}
+uintptr_t tlsf_get_free_size(void *pool){
+ (void)pool;return WRITER_VA+JIT_BYTES-allocated;
+}
+void LRU_InvalidateByM68kAddress(uint32_t a){(void)a;}
+void M68K_PrintContext(void *ctx){(void)ctx;}
+void kprintf(const char *fmt,...){(void)fmt;}
+uint8_t cache_read_8(enum CacheType t,uint32_t a){
+ (void)t;return *(volatile uint8_t *)(uintptr_t)a;
+}
+uint16_t cache_read_16(enum CacheType t,uint32_t a){
+ (void)t;return *(volatile uint16_t *)(uintptr_t)a;
+}
+uint32_t cache_read_32(enum CacheType t,uint32_t a){
+ (void)t;return *(volatile uint32_t *)(uintptr_t)a;
+}
+uint64_t cache_read_64(enum CacheType t,uint32_t a){
+ (void)t;return *(volatile uint64_t *)(uintptr_t)a;
+}
+void arm_flush_dcache_for_jit(uintptr_t a,uint32_t n){
+ (void)a;(void)n;
+}
+void arm_flush_icache_for_jit(uintptr_t a,uint32_t n){
+ void *rx=NULL;
+ if(pi5_jit_publish_code(&region,(void*)(a&~EXEC_OR),n,1,&rx)!=0 ||
+    (uintptr_t)rx!=a)publish_error=1;
+}
+typedef struct {uint32_t d0,d1,pc,sr;uint64_t insns;} capture_t;
+extern void pi5_run_emulated_block(void*,uint32_t,capture_t*);
+extern void M68K_InitializeCache(void);
+extern struct M68KTranslationUnit *M68K_GetTranslationUnit(uint16_t*);
+extern struct M68KTranslationUnit *M68K_VerifyUnitCRC32(struct M68KTranslationUnit*);
+
+/* Keep the status buffer accessible before BE MMU, through BE MMU and
+ * after the return to LE. Fields are byte-written to avoid endian ambiguity.
+ * Bytes 0..8: original completion signature
+ * 10: last completed phase; 11: MMU reason; 12: guest opcode count;
+ * 13: generated ARM instruction count; 14: unsupported call count;
+ * 15: exact final error code.
+ * 16-35: D0, D1, PC, SR, committed instructions as BE wire u32 values.
+ */
+__attribute__((section(".text.be_entry"),used))
+int emu68_be_entry(uint8_t *result) {
+    if(!result) return 1;
+    result[10]=1u;result[0]='B';
+    volatile uint32_t mark=UINT32_C(0x11223344);
+    if(*(volatile const uint8_t *)&mark != 0x11u) {
+        result[15]=2u;return 2;
+    }
+    result[1]='E';result[10]=2u;
+    int err=be_mmu_setup((uintptr_t)result);
+    if(err) {
+        result[11]=(uint8_t)err;
+        result[15]=(uint8_t)(20+err);
+        return 20+err;
+    }
+    result[2]='M';result[10]=3u;
+    allocated=WRITER_VA;
+    heap_used=0;
+    clear(&state,sizeof(state));
+    state.JIT_CONTROL=(4u<<JCCB_INSN_DEPTH);
+    state.JIT_CONTROL2=0;
+    result[10]=4u;
+    if(pi5_jit_region_init(&region,WRITER_VA,EXEC_VA,
+                          JIT_BYTES,PAGE_BYTES,1u)!=0) {
+        err=31;goto end;
+    }
+    result[10]=5u;
+    uint16_t *ops=(uint16_t*)(uintptr_t)GUEST_VA;
+    ops[0]=0x7005;
+    ops[1]=0x7207;
+    ops[2]=0x5280;
+    ops[3]=0x7209;
+    result[10]=6u;
+    M68K_InitializeCache();
+    struct M68KTranslationUnit *unit=M68K_GetTranslationUnit(ops);
+    result[10]=7u;
+    if(!unit) { err=32;goto end; }
+    result[12]=(uint8_t)unit->mt_M68kInsnCnt;
+    result[13]=(uint8_t)unit->mt_ARMInsnCnt;
+    if(unit->mt_M68kInsnCnt!=4u) {err=36;goto end;}
+    if(unit->mt_ARMInsnCnt==0u) {err=37;goto end;}
+    if((uintptr_t)unit->mt_ARMEntryPoint!=
+       ((uintptr_t)&unit->mt_ARMCode[0]|EXEC_OR)) {err=38;goto end;}
+    if(publish_error) {err=39;goto end;}
+    result[3]='T';result[10]=8u;
+    capture_t c={0};
+    c.sr=SR_X;
+    pi5_run_emulated_block(unit->mt_ARMEntryPoint,(uint32_t)GUEST_VA,&c);
+    report_u32(result+16u,c.d0);
+    report_u32(result+20u,c.d1);
+    report_u32(result+24u,c.pc);
+    report_u32(result+28u,c.sr);
+    report_u32(result+32u,(uint32_t)c.insns);
+    result[10]=9u;
+    if(c.d0!=6u||c.d1!=9u) {err=33;goto end;}
+    if(c.pc!=GUEST_VA+8u||c.insns!=4u) {err=40;goto end;}
+    if((c.sr&SR_CCR)!=0u) {err=41;goto end;}
+    result[4]='J';
+    if(M68K_VerifyUnitCRC32(unit)!=unit) {err=34;goto end;}
+    result[5]='C';result[10]=10u;
+    result[14]=(uint8_t)unsupported_test_calls;
+    if(unsupported_test_calls!=0u) {err=35;goto end;}
+    result[6]='6';result[7]='9';result[8]='P';result[10]=11u;
+    err=0;
+end:
+    result[14]=(uint8_t)unsupported_test_calls;
+    result[15]=(uint8_t)err;
+    be_mmu_off();
+    return err;
+}

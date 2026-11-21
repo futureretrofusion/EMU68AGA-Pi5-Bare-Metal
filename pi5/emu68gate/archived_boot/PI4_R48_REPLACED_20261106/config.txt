@@ -1,0 +1,14 @@
+# FRF EMU68AGA Bare Metal R48 — BCM2711 onboard xHCI, Pi4B/CM4
+# Pi4B USB-C / CM4 IO USB; NOT Pi4B VL805 USB-A
+# Compiled candidate; hardware USB support unverified.
+[all]
+arm_64bit=1
+kernel=kernel8.img
+disable_splash=1
+enable_uart=1
+hdmi_force_hotplug=1
+gpu_mem=32
+otg_mode=1
+
+# Kickstart 3.1 + SysInfo DD ADF self-contained boot bundle.
+initramfs EMU68AGA_PI4_SYSINFO_BOOT.bin followkernel

@@ -1,0 +1,12 @@
+# Pi5-specific framebuffer text drawing only, tested under LE AArch64 QEMU
+CROSS ?= aarch64-linux-gnu-
+CC := $(CROSS)gcc
+QEMU ?= qemu-aarch64
+CFLAGS := -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -mgeneral-regs-only -march=armv8-a -std=gnu11 -Wall -Wextra -Werror -DPI5_TEST_CONSOLE -I.
+LDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,--build-id=none -Wl,-T,linker.ld
+.PHONY: test
+build/frf-pi5-screen-test.elf: screen_test_start.S screen_test_main.c display.c runtime.c linker.ld
+	@mkdir -p build
+	$(CC) $(CFLAGS) screen_test_start.S screen_test_main.c display.c runtime.c $(LDFLAGS) -o $@
+test: build/frf-pi5-screen-test.elf
+	$(QEMU) ./build/frf-pi5-screen-test.elf

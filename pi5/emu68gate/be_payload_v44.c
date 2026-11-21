@@ -1,0 +1,1293 @@
+/* SPDX-License-Identifier: MIT
+ * Pi5-only Emu68 1.119 genuine BE AArch64 translation-unit hardware gate.
+ * Uses the actual Emu68 opcode translator, no E-UAE and no fake instruction
+ * engine. An isolated early boot test; NOT yet Kickstart/ADF/AGA boot.
+ *
+ * Firmware -> LE HDMI preflight -> MMU-OFF BE handoff -> BE MMU ->
+ * genuine Emu68 68K MOVEQ/ADDQ JIT -> MMU-OFF return to LE HDMI report.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include "M68k.h"
+#include "cache.h"
+#include "jit_address.h"
+#include "jit_sync.h"
+#include "pi5_cia_v44.h"
+#include "../chipset119/bridge.h"
+
+#define GUEST_VA UINT64_C(0x10010000)
+#define WRITER_VA UINT64_C(0x20000000)
+#define EXEC_VA UINT64_C(0x1020000000)
+#define EXEC_OR UINT64_C(0x1000000000)
+#define JIT_BYTES (512u*4096u)
+#define KICK_ROM_PA UINT64_C(0x01001000)
+#define MEDIA_PA UINT64_C(0x01000000)
+#define MEDIA_BYTES UINT32_C(1953792)
+#define SYSINFO_ADF_PA UINT64_C(0x01101000)
+#define SYSINFO_ADF_BYTES UINT32_C(901120)
+#define CHIP_RAM_PA UINT64_C(0x02000000)
+#define CHIP_RAM_BYTES UINT32_C(0x00200000)
+#define AGA_HEAP_PA UINT64_C(0x02800000)
+#define AGA_HEAP_BYTES UINT32_C(0x00800000)
+#define KICK_ROM_SIZE 1048576u
+#define KICK_ROM_E0 UINT64_C(0x00e00000)
+#define KICK_ROM_F8 UINT64_C(0x00f80000)
+#define KICK_ENTRY UINT32_C(0x00f800d2)
+#define RO_GUEST (VALID|AF|SHARE|AP_RO|PXN|UXN)
+
+#define PAGE_BYTES 4096u
+#define FB_ALIAS_VA UINT64_C(0x30000000)
+#define FB_MAP_MB 48u
+#define FB_L2_BLOCK (RW_XN & ~UINT64_C(2))
+#define FB_ENTRY_MAGIC 0x35u
+
+/* BE payload comprises RO/X code and RW/XN state. The translation tables
+ * MUST be written in BE at EE=1, before enabling stage-1 translation.
+ */
+#define VALID UINT64_C(3)
+#define AF (UINT64_C(1)<<10)
+#define SHARE (UINT64_C(3)<<8)
+#define AP_RO (UINT64_C(2)<<6)
+#define PXN (UINT64_C(1)<<53)
+#define UXN (UINT64_C(1)<<54)
+#define RW_XN (VALID|AF|SHARE|PXN|UXN)
+#define RO_EXEC (VALID|AF|SHARE|AP_RO|UXN)
+#define MASK UINT64_C(0x0000fffffffff000)
+#define L1_IDX(p) (((p)>>30)&511u)
+#define L2_IDX(p) (((p)>>21)&511u)
+#define L3_IDX(p) (((p)>>12)&511u)
+
+static uint64_t l0[512] __attribute__((aligned(4096)));
+static uint64_t l1[512] __attribute__((aligned(4096)));
+static uint64_t l2_lo[512] __attribute__((aligned(4096)));
+static uint64_t l2_rx[512] __attribute__((aligned(4096)));
+static uint64_t l3_le[512] __attribute__((aligned(4096)));
+static uint64_t l3_be[4][512] __attribute__((aligned(4096)));
+static uint64_t l3_src[512] __attribute__((aligned(4096)));
+static uint64_t l3_rw[512] __attribute__((aligned(4096)));
+static uint64_t l3_rx[512] __attribute__((aligned(4096)));
+/* Separate E0/F8 guest ROM second-level block: 1MiB file at 16MiB PA.
+ * Physical immutable 68K source pages are NON-executable to ARM64.
+ */
+static uint64_t l3_rom[512] __attribute__((aligned(4096)));
+static uint64_t l3_io[512] __attribute__((aligned(4096)));
+static uint64_t l3_cia[512] __attribute__((aligned(4096)));
+static uint64_t l3_media[512] __attribute__((aligned(4096)));
+static uint64_t l3_chip[512] __attribute__((aligned(4096)));
+static uint64_t l3_heap[4][512] __attribute__((aligned(4096)));
+static uint8_t guest_backing[PAGE_BYTES] __attribute__((aligned(4096)));
+uint8_t jit_backing[JIT_BYTES] __attribute__((aligned(4096)));
+static uint8_t mmio_custom[4096] __attribute__((aligned(4096)));
+static uint8_t mmio_ciaa[4096] __attribute__((aligned(4096)));
+static uint8_t mmio_ciab[4096] __attribute__((aligned(4096)));
+/* Kickstart probes the unset F0 ROM-bank and DA8000 reset latch after
+ * computing checksum. A missing guest page must not become an EL1
+ * translation abort. Unpopulated ROM reads return open bus 0xffff.
+ * Gayle latch is a shadow, not yet a complete chipset device.
+ */
+static uint8_t rom_open_bus[4096] __attribute__((aligned(4096)));
+static uint8_t gayle_reset_shadow[4096] __attribute__((aligned(4096)));
+/* Physical framebuffer description arrives byte-packed through the existing
+ * LE->BE report pointer on the second entry. No extra bridge roundtrips.
+ * Map a 48MiB aperture at a high VA separate from the 68K address space.
+ */
+static uintptr_t pi5_fb_pa,pi5_fb_va;
+static uint32_t pi5_fb_size,pi5_fb_width,pi5_fb_height,pi5_fb_pitch;
+static uint8_t pi5_fb_depth,pi5_fb_order,pi5_fb_mapped;
+static uint32_t pi5_fb_presented_frames,pi5_fb_heartbeat;
+static uint32_t pi5_wire32(const uint8_t *b) {
+    return ((uint32_t)b[0]<<24)|((uint32_t)b[1]<<16)|
+           ((uint32_t)b[2]<<8)|b[3];
+}
+extern char __be_start[], __be_text_end[], __be_ro_end[], __be_end[];
+static uintptr_t ptr(const void *v) {return (uintptr_t)v;}
+static uint64_t tab(const void *v) {return ((uint64_t)ptr(v)&MASK)|VALID;}
+static uint64_t page(uint64_t pa,uint64_t flags) {return (pa&MASK)|flags;}
+
+static int be_mmu_setup(uintptr_t report_pa, uintptr_t rom_pa, uint32_t rom_bytes) {
+    const uintptr_t start=(uintptr_t)__be_start;
+    const uintptr_t finish=(uintptr_t)__be_end;
+    if(start!=UINT64_C(0x00400000) || finish<=start ||
+       finish>UINT64_C(0x00c00000) ||
+       (ptr(guest_backing)&4095u) || (ptr(jit_backing)&4095u) ||
+       L1_IDX(GUEST_VA)!=0 || L1_IDX(WRITER_VA)!=0 ||
+       L1_IDX(EXEC_VA)==L1_IDX(WRITER_VA) ||
+       rom_pa!=KICK_ROM_PA || rom_bytes!=KICK_ROM_SIZE)return 1;
+    l0[0]=tab(l1);
+    l1[0]=tab(l2_lo);
+    l1[L1_IDX(EXEC_VA)]=tab(l2_rx);
+    /* The LE boot image/report is data only during the BE guest test. */
+    l2_lo[0]=tab(l3_le);
+    /* Original 1.119 AGA chipset requires actual guest Chip RAM. Both
+     * 68K low 2MiB and the AGA core's host-side pointer alias refer to
+     * the same backing physical bytes at 32MiB. BE code itself starts
+     * at physical/virtual 4MiB; LE boot isn't running with BE tables.
+     */
+    for(unsigned i=0;i<512u;i++) {
+        l3_le[i]=page(CHIP_RAM_PA+i*PAGE_BYTES,RW_XN);
+        l3_chip[i]=page(CHIP_RAM_PA+i*PAGE_BYTES,RW_XN);
+        l3_media[i]=page(MEDIA_PA+i*PAGE_BYTES,RO_GUEST);
+    }
+    l2_lo[L2_IDX(CHIP_RAM_PA)]=tab(l3_chip);
+    l2_lo[L2_IDX(MEDIA_PA)]=tab(l3_media);
+    for(unsigned n=0;n<4u;n++) {
+        l2_lo[L2_IDX(AGA_HEAP_PA)+n]=tab(l3_heap[n]);
+        for(unsigned i=0;i<512u;i++)
+            l3_heap[n][i]=page(AGA_HEAP_PA+
+                  n*UINT64_C(0x200000)+i*PAGE_BYTES,RW_XN);
+    }
+    /* Map only the BE payload's actual pages; W^X code/data separation. */
+    for(uintptr_t va=start;va<finish;va+=4096u) {
+        unsigned seg=(unsigned)((va-start)>>21);
+        if(seg>=4u)return 2;
+        l2_lo[L2_IDX(va)]=tab(l3_be[seg]);
+        const uint64_t flags=va<(uintptr_t)__be_text_end?RO_EXEC:
+                             va<(uintptr_t)__be_ro_end?(RO_EXEC|PXN):RW_XN;
+        l3_be[seg][L3_IDX(va)]=page(va,flags);
+    }
+    /* LE caller's byte-granular result is after the embedded BE image,
+     * not within the 0x80000..2MiB first-stage boot area.
+     * Map ONLY its exact physical 4KiB page as writable nonexecutable.
+     */
+    if(report_pa<finish || report_pa>=UINT64_C(0x00c00000))return 5;
+    const uintptr_t rp=report_pa & ~(uintptr_t)4095;
+    const unsigned rpseg=(unsigned)((rp-start)>>21);
+    if(rpseg>=4u)return 6;
+    if(l2_lo[L2_IDX(rp)]==0u)
+        l2_lo[L2_IDX(rp)]=tab(l3_be[rpseg]);
+    else if(l2_lo[L2_IDX(rp)]!=tab(l3_be[rpseg]))
+        return 7;
+    /* Live Emu68 re-enters this BE MMU setup on every CPU slice.
+     * An identical status-buffer PTE is expected on subsequent calls. */
+    const uint64_t report_pte=page(rp,RW_XN);
+    if(l3_be[rpseg][L3_IDX(rp)]!=0u &&
+       l3_be[rpseg][L3_IDX(rp)]!=report_pte)return 8;
+    l3_be[rpseg][L3_IDX(rp)]=report_pte;
+    /* v0.14: report at 0xAA4000 is outside linked BE image.
+     * Last 2MiB segment contains ONLY BE data/stack + LE status buffer.
+     * Use an explicit L2 block, writable and execute-never, avoiding
+     * the L3 miss seen on Pi5 (ESR=0x90000047 FAR=0xAA400A).
+     * L2 block descriptor bits[1:0]=01; tables use 11.
+     */
+    if((uintptr_t)__be_ro_end>=UINT64_C(0x00a00000) ||
+       finish>UINT64_C(0x00c00000) ||
+       (rp & ~(uintptr_t)0x1fffff)!=UINT64_C(0x00a00000))
+        return 12;
+    /* BE data/report and CIA share L2 index 5: NEVER replace this
+     * table entry with a block or separate CIA L3 table. */
+    l2_lo[L2_IDX(rp)]=tab(l3_be[rpseg]);
+    /* The Pi5 LE boot phase already checked FDT /chosen/initrd,
+     * exact 1MiB length, both ROM headers and CRC32, before BE entry.
+     * The original Emu68 AGA map uses E0 and F8 for these ROM banks.
+     */
+    if(L2_IDX(KICK_ROM_E0)!=L2_IDX(KICK_ROM_F8) ||
+       (l2_lo[L2_IDX(KICK_ROM_E0)]!=0u &&
+        l2_lo[L2_IDX(KICK_ROM_E0)]!=tab(l3_rom)) ||
+       l2_lo[L2_IDX(MEDIA_PA)]!=tab(l3_media))return 9;
+    l2_lo[L2_IDX(KICK_ROM_E0)]=tab(l3_rom);
+    /* L2 covers E00000..FFFFFF. Guest reads of unpopulated F00000
+     * otherwise generate an ARM EL1 fault before Kickstart initializes.
+     */
+    for(unsigned i=0;i<4096u;i++)rom_open_bus[i]=0xffu;
+    for(unsigned i=0;i<512u;i++)
+        l3_rom[i]=page(ptr(rom_open_bus),RO_GUEST);
+    for(unsigned i=0u;i<128u;i++) {
+        l3_rom[L3_IDX(KICK_ROM_E0)+i]=page(rom_pa+i*PAGE_BYTES,RO_GUEST);
+        l3_rom[L3_IDX(KICK_ROM_F8)+i]=
+             page(rom_pa+524288u+i*PAGE_BYTES,RO_GUEST);
+    }
+    /* V0.8 shadows only for guest register access. Real donor writes
+     * are committed after every 68K block, with no physical PiStorm bus. */
+    l2_lo[L2_IDX(UINT64_C(0xdff000))]=tab(l3_io);
+    l3_io[L3_IDX(UINT64_C(0xdff000))]=page(ptr(mmio_custom),RW_XN);
+    /* Kickstart probes the Gayle/reset latch at DA8000. This 4KiB
+     * shadow is mapped so guest access cannot abort the ARM64 runtime.
+     */
+    l3_io[L3_IDX(UINT64_C(0xda8000))]=
+        page(ptr(gayle_reset_shadow),RW_XN);
+    /* Critical v0.16 fix: CIA pages at 0xBFD/0xBFE occupy the very same
+     * L2 2MiB region as BE stack + LE status at 0xAAxxxx.
+     * Keep the shared l3_be[3] table, map individual CIA pages into it.
+     */
+    if(L2_IDX(UINT64_C(0xbfd000))!=L2_IDX(rp) ||
+       L2_IDX(UINT64_C(0xbfe000))!=L2_IDX(rp) ||
+       (l3_be[rpseg][L3_IDX(UINT64_C(0xbfd000))] &&
+        l3_be[rpseg][L3_IDX(UINT64_C(0xbfd000))]!=page(ptr(mmio_ciab),RW_XN)) ||
+       (l3_be[rpseg][L3_IDX(UINT64_C(0xbfe000))] &&
+        l3_be[rpseg][L3_IDX(UINT64_C(0xbfe000))]!=page(ptr(mmio_ciaa),RW_XN)))
+        return 13;
+    l3_be[rpseg][L3_IDX(UINT64_C(0xbfd000))]=page(ptr(mmio_ciab),RW_XN);
+    l3_be[rpseg][L3_IDX(UINT64_C(0xbfe000))]=page(ptr(mmio_ciaa),RW_XN);
+    /* v0.43 test: Kickstart CLR.B BFA001/BFA201 before BFE001.
+     * Tentative one-page alias to CIA-A shadow. Do not map entire BF region.
+     * Preserve actual store semantics; this is not a final CIA implementation.
+     */
+    if(l3_be[rpseg][L3_IDX(UINT64_C(0xbfa000))] &&
+       l3_be[rpseg][L3_IDX(UINT64_C(0xbfa000))]!=page(ptr(mmio_ciaa),RW_XN))
+        return 43;
+    l3_be[rpseg][L3_IDX(UINT64_C(0xbfa000))]=page(ptr(mmio_ciaa),RW_XN);
+    l2_lo[L2_IDX(GUEST_VA)]=tab(l3_src);
+    l3_src[L3_IDX(GUEST_VA)]=page(ptr(guest_backing),RW_XN);
+    l2_lo[L2_IDX(WRITER_VA)]=tab(l3_rw);
+    l2_rx[L2_IDX(EXEC_VA)]=tab(l3_rx);
+    for(unsigned i=0;i<JIT_BYTES/PAGE_BYTES;i++) {
+        l3_rw[L3_IDX(WRITER_VA)+i]=page(ptr(jit_backing)+i*PAGE_BYTES,RW_XN);
+        l3_rx[L3_IDX(EXEC_VA)+i]=page(ptr(jit_backing)+i*PAGE_BYTES,RO_EXEC);
+    }
+    /* LE firmware framebuffer is already allocated before BE entry. When
+     * the persistent mode is selected, map it into a separate BE virtual
+     * aperture. These are 2MiB L2 BLOCK descriptors (low bits 01), not
+     * 4K page descriptors. Reject invalid values rather than scribbling.
+     */
+    pi5_fb_mapped=0u;
+    if(pi5_fb_pa && pi5_fb_size) {
+        uintptr_t base=pi5_fb_pa&~(uintptr_t)0x1fffffu;
+        uintptr_t off=pi5_fb_pa-base;
+        if((pi5_fb_depth!=16u && pi5_fb_depth!=32u) ||
+           pi5_fb_width<640u || pi5_fb_width>4096u ||
+           pi5_fb_height<620u || pi5_fb_height>2160u ||
+           pi5_fb_pitch < pi5_fb_width*(pi5_fb_depth/8u) ||
+           (uint64_t)pi5_fb_pitch*pi5_fb_height>pi5_fb_size ||
+           pi5_fb_size>40u*1024u*1024u ||
+           off+pi5_fb_size>FB_MAP_MB*1024u*1024u ||
+           pi5_fb_pa+pi5_fb_size>UINT64_C(0x40000000))
+            return 14;
+        for(unsigned j=0;j<FB_MAP_MB/2u;j++) {
+            uintptr_t va=(uintptr_t)FB_ALIAS_VA+(uintptr_t)j*0x200000u;
+            uintptr_t pa=base+(uintptr_t)j*0x200000u;
+            if(l2_lo[L2_IDX(va)]!=0u)return 15;
+            l2_lo[L2_IDX(va)]=((uint64_t)pa&MASK)|FB_L2_BLOCK;
+        }
+        pi5_fb_va=(uintptr_t)FB_ALIAS_VA+off;
+        pi5_fb_mapped=1u;
+    }
+    uint64_t pa_range;
+    __asm__ volatile("mrs %0,id_aa64mmfr0_el1":"=r"(pa_range));
+    pa_range&=15u;
+    if(pa_range<2u || pa_range>5u)return 3;
+    /* 48-bit VA, 4KiB TG0, inner-shareable, WB caching, TTBR1 disabled. */
+    const uint64_t tcr=16u|(1u<<8)|(1u<<10)|(3u<<12)|
+                       (1u<<23)|(pa_range<<32);
+    const uint64_t mair=UINT64_C(0x000000ff);
+    __asm__ volatile(
+        "dsb sy\n"
+        "msr mair_el1,%0\n"
+        "msr tcr_el1,%1\n"
+        "msr ttbr0_el1,%2\n"
+        "isb\n"
+        "tlbi vmalle1\n"
+        "dsb ish\n"
+        "isb\n"
+        :: "r"(mair),"r"(tcr),"r"((uint64_t)ptr(l0)):"memory");
+    /* The LE bridge has already switched EL1 and EL0 into BE mode while
+     * the MMU was OFF. The BE-written tables must NOT be reused in LE mode.
+     */
+    uint64_t sctlr;
+    __asm__ volatile("mrs %0,sctlr_el1":"=r"(sctlr));
+    if(!(sctlr&(UINT64_C(1)<<25)))return 4;
+    /* On the persistent BE runtime only, switch to Normal WB caching.
+     * The diagnostic first-stage LE/BE round-trip remains unchanged.
+     * WXN remains set: the JIT writer is RW+XN, its executable alias
+     * RO+X. The existing pi5_jit_sync_aliases() performs DC CVAU /
+     * IC IVAU + barriers after code generation.
+     * Pre-cache firmware boot operated with C/I off (v0.37 hardware).
+     * Re-run after a cache/MMU hardware audit if upstream state differs.
+     */
+    if(((const uint8_t *)report_pa)[126]==FB_ENTRY_MAGIC) {
+        __asm__ volatile("dsb sy\nic iallu\ndsb sy\nisb":::"memory");
+        sctlr|=(UINT64_C(1)<<12)|(UINT64_C(1)<<2)|UINT64_C(1);
+        sctlr&=~(UINT64_C(1)<<1); /* A=0 for Normal-memory reads */
+    } else {
+        sctlr|=1u;
+    }
+    __asm__ volatile("dsb sy\nmsr sctlr_el1,%0\nisb"::"r"(sctlr):"memory");
+    return 0;
+}
+
+/* In v0.2 the ARM64 JIT actually returned x0==0 but the LE display
+ * observed only pre-MMU PHASE=2. The BE stage wrote later status bytes
+ * while SCTLR.C was set; disabling stage-1 translation without flushing
+ * the 64-byte status line lost those dirty writes to physical DRAM.
+ *
+ * Clean and invalidate by VA to PoC while the BE identity mapping and
+ * D-cache are still live. CTR_EL0.DminLine specifies the true cache-line
+ * size in units of 4 bytes, so this works beyond Pi5's 64-byte lines.
+ */
+static void be_clean_report_to_poc(const uint8_t *result, uint32_t bytes) {
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const uint32_t shift=(uint32_t)((ctr>>16)&15u);
+    const uintptr_t line=(uintptr_t)4u<<shift;
+    const uintptr_t start=(uintptr_t)result & ~(line-1u);
+    const uintptr_t finish=((uintptr_t)result+bytes+line-1u)&~(line-1u);
+    __asm__ volatile("dsb sy":::"memory");
+    for(uintptr_t va=start;va<finish;va+=line)
+        __asm__ volatile("dc civac, %0"::"r"(va):"memory");
+    __asm__ volatile("dsb sy":::"memory");
+}
+extern void be_restore_le_vectors(void);
+static void be_mmu_off(const uint8_t *report) {
+    /* All v0.3 diagnostic bytes written while BE MMU+cache were enabled
+     * must be visible at the Point of Coherency when the LE boot phase
+     * reads them with its original MMU-off identity addressing.
+     */
+    be_clean_report_to_poc(report,128u);
+    uint64_t s;
+    __asm__ volatile("mrs %0,sctlr_el1":"=r"(s)::"memory");
+    /* Clear M, C and I together. The original v0.2 left D/I caches
+     * enabled while switching to a non-translated, LE boot environment.
+     * The explicit C clean above prevents silent BE results being lost.
+     */
+    s &= ~((UINT64_C(1)<<12)|(UINT64_C(1)<<2)|UINT64_C(1));
+    __asm__ volatile("dsb sy\nmsr sctlr_el1,%0\nisb\n"
+                     :: "r"(s):"memory");
+    be_restore_le_vectors();
+    /* The BE ROM/JIT experiment owns no persistent modified guest RAM.
+     * LE trampoline can now flip EE/E0 safely without a BE MMU table.
+     */
+}
+static pi5_jit_region_t region;
+volatile uintptr_t pi5_native_jit_allocated;
+#define allocated pi5_native_jit_allocated
+static uint8_t heap[1048576] __attribute__((aligned(64)));
+static size_t heap_used;
+static struct M68KState state;
+struct M68KState *__m68k_state=&state;
+void *jit_tlsf=(void*)1;
+void *tlsf=(void*)2;
+int debug_not_implemented;
+static int publish_error;
+extern volatile uint32_t unsupported_test_calls;
+static void report_u32(uint8_t *b,uint32_t value) {
+    b[0]=(uint8_t)(value>>24);
+    b[1]=(uint8_t)(value>>16);
+    b[2]=(uint8_t)(value>>8);
+    b[3]=(uint8_t)value;
+}
+static void clear(void *p,size_t n){uint8_t*b=p;while(n--)*b++=0;}
+
+/* Continuous native Emu68 execution slices. Unlike the old first-opcode
+ * hardware gate there is no fixed five-instruction stopping condition.
+ * A slice is a scheduling quantum, not a halt: LE resumes execution.
+ * Genuine Kickstart runs from the ROM; MMIO shadow is experimental and
+ * unsupported devices must not be presented as functioning hardware.
+ */
+extern void M68K_InitializeCache(void);
+extern struct M68KTranslationUnit *M68K_GetTranslationUnit(uint16_t*);
+typedef struct {
+    uint32_t d[8],a[8],pc,sr;
+    uint64_t insns;
+} live_cpu_t;
+static live_cpu_t live_cpu;
+static uint32_t live_started,live_slices,live_errors;
+static pi5_aga119_t live_aga;
+static uint8_t mmio_snapshot[512] __attribute__((aligned(64)));
+static uint8_t cia_b_last;
+static pi5_cia_v44_t pi5_cia_early;
+static uint8_t cia_a_pra_last,cia_a_ddra_last;
+static uint32_t live_last_pc;
+#define LIVE_QUANTUM 256u /* retained for rollback harness */
+#define PI5_USE_NATIVE_MAINLOOP 1
+extern volatile uint32_t pi5_native_dispatch_calls;
+extern volatile uint32_t pi5_native_dispatch_pc;
+extern volatile uint32_t pi5_native_last_unit_pc;
+extern volatile uint32_t pi5_native_last_unit_len;
+extern volatile uint32_t pi5_native_in_block;
+volatile uint32_t pi5_native_budget;
+volatile uint32_t pi5_native_exit_reason;
+extern volatile uint32_t pi5_native_stopped,pi5_native_stop_count;
+static uint32_t pi5_native_cache_recycles;
+/* CNTVCT-based AGA pacing: 50 Hz PAL, 312.5 scanlines/frame. */
+static uint64_t pi5_aga_line_deadline,pi5_aga_ticks_per_line;
+static uint64_t pi5_start_ticks,pi5_clock_hz;
+static uint64_t pi5_prof_cpu_ticks,pi5_prof_aga_ticks,pi5_prof_video_ticks;
+static uint32_t pi5_ticks_us(uint64_t ticks) {
+    return pi5_clock_hz?(uint32_t)((ticks*UINT64_C(1000000))/pi5_clock_hz):0u;
+}
+static uint64_t pi5_now_ticks(void) {
+    uint64_t n=0u;
+    __asm__ volatile("mrs %0,cntvct_el0":"=r"(n));
+    return n;
+}
+#define PI5_MEASURED_BUDGET 4096u
+#define LIVE_CACHE_SLOTS 2048u
+static struct {
+    uint32_t pc;
+    struct M68KTranslationUnit *unit;
+} live_units[LIVE_CACHE_SLOTS];
+extern void pi5_run_kick_live(void *,uint32_t,live_cpu_t *);
+extern void pi5_run_native_mainloop(void);
+static void live_u32(uint8_t *p,uint32_t v) { report_u32(p,v); }
+static void shadow16(unsigned off,uint16_t value) {
+    mmio_custom[off]=(uint8_t)(value>>8);
+    mmio_custom[off+1u]=(uint8_t)value;
+}
+static void live_before_io(void) {
+    /* Only known non-destructive register reads. Every source remains
+     * the actual PiStormAGA donor core, not a hardcoded ROM response. */
+    static const uint16_t regs[]={
+        0x002u,0x004u,0x006u,0x00au,0x016u,
+        0x018u,0x01au,0x01cu,0x01eu
+    };
+    for(unsigned i=0;i<sizeof(regs)/sizeof(regs[0]);i++)
+        shadow16(regs[i],(uint16_t)pi5_aga119_custom_read(
+            &live_aga,0xdff000u+regs[i],2));
+    for(unsigned i=0;i<512u;i++)mmio_snapshot[i]=mmio_custom[i];
+    uint64_t v=0;
+    /* v44: keep CIA-A PRA input status and output latch separate.
+     * Both BFAxxx and BFExxx map the same physical 8520 page.
+     * At RESET, PRA bit0 is input/pulled high until DDRA enables it.
+     */
+    if(pi5_aga119_trap_read(&live_aga,0xbfe001u,1,&v)) {
+        pi5_cia_v44_inputs(&pi5_cia_early,(uint8_t)v,0xffu);
+    }
+    uint8_t pin=0xffu;
+    if(pi5_cia_v44_read(&pi5_cia_early,0,0,&pin))
+        mmio_ciaa[1]=pin;
+    mmio_ciaa[0x201]=pi5_cia_early.ddra[0];
+    cia_a_pra_last=mmio_ciaa[1];
+    cia_a_ddra_last=mmio_ciaa[0x201];
+    if(pi5_aga119_trap_read(&live_aga,0xbfd100u,1,&v))
+        mmio_ciab[0x100]=(uint8_t)v;
+    cia_b_last=mmio_ciab[0x100];
+}
+static void live_after_io(void) {
+    for(unsigned off=0;off<0x200u;off+=2u) {
+        if(mmio_custom[off]!=mmio_snapshot[off] ||
+           mmio_custom[off+1u]!=mmio_snapshot[off+1u]) {
+            const uint16_t val=((uint16_t)mmio_custom[off]<<8) |
+                (uint16_t)mmio_custom[off+1u];
+            pi5_aga119_custom_write(&live_aga,0xdff000u+off,2,val);
+        }
+    }
+    /* Each start-up instruction is individually committed. This avoids
+     * losing the CLR/DDR write ordering inside a 4096-insn quantum.
+     * A true synchronous MMIO trap remains the long-term solution.
+     */
+    if(mmio_ciaa[1]!=cia_a_pra_last)
+        (void)pi5_cia_v44_write(&pi5_cia_early,0,0,mmio_ciaa[1]);
+    if(mmio_ciaa[0x201]!=cia_a_ddra_last)
+        (void)pi5_cia_v44_write(&pi5_cia_early,0,2,mmio_ciaa[0x201]);
+    if(mmio_ciab[0x100]!=cia_b_last)
+        pi5_aga119_ciab_prb(&live_aga,mmio_ciab[0x100]);
+}
+static void live_start(void) {
+    /* The Step-9 self-test uses the same core; reset its state before
+     * real ROM activity so DMA test state is not inherited by Kickstart. */
+    aga_reset(live_aga.core);
+    for(unsigned i=0;i<CHIP_RAM_BYTES;i++)
+        ((volatile uint8_t*)(uintptr_t)CHIP_RAM_PA)[i]=0;
+    pi5_aga119_insert_adf(&live_aga,0,
+        (const uint8_t*)(uintptr_t)SYSINFO_ADF_PA,SYSINFO_ADF_BYTES,1);
+    clear(&live_cpu,sizeof(live_cpu));
+    clear(live_units,sizeof(live_units));
+    clear(mmio_custom,sizeof(mmio_custom));
+    clear(mmio_ciaa,sizeof(mmio_ciaa));
+    clear(mmio_ciab,sizeof(mmio_ciab));
+    pi5_cia_v44_reset(&pi5_cia_early);
+    live_cpu.pc=KICK_ENTRY;
+    live_cpu.sr=SR_S|SR_IPL;
+    live_cpu.a[7]=0x400u;
+#if PI5_USE_NATIVE_MAINLOOP
+    /* Transition from the diagnostic live_cpu structure to the REAL
+     * Emu68 CPU context. Guest registers and caches persist between
+     * translation-unit quanta. */
+    clear(&state,sizeof(state));
+    state.PC=KICK_ENTRY;
+    state.SR=SR_S|SR_IPL;
+    state.A[7].u32=0x400u;
+    state.ISP.u32=0x400u;
+    /* Until the Pi5 has an independent AGA core, every guest STOP must
+     * be visible at a native dispatch boundary. This is still the REAL
+     * Emu68 JIT loop, but temporarily uses one-opcode translation units.
+     */
+    state.JIT_CONTROL=(1u<<JCCB_INSN_DEPTH);
+    state.JIT_CONTROL2=0u;
+    state.CACR=CACR_IE;
+    state.INSN_COUNT=0u;
+    allocated=WRITER_VA;
+    heap_used=0u;
+    M68K_InitializeCache();
+    uint64_t fr=0u,now=0u;
+    __asm__ volatile("mrs %0,cntfrq_el0":"=r"(fr));
+    __asm__ volatile("mrs %0,cntvct_el0":"=r"(now));
+    pi5_start_ticks=now;
+    pi5_clock_hz=fr;
+    pi5_native_dispatch_calls=0u;
+    pi5_native_dispatch_pc=0u;
+    pi5_native_last_unit_pc=0u;
+    pi5_native_last_unit_len=0u;
+    pi5_native_in_block=0u;
+    pi5_prof_cpu_ticks=0u;
+    pi5_prof_aga_ticks=0u;
+    pi5_prof_video_ticks=0u;
+    pi5_aga_ticks_per_line=fr/15625u; /* PAL horizontal scans/sec */
+    if(!pi5_aga_ticks_per_line)pi5_aga_ticks_per_line=1u;
+    pi5_aga_line_deadline=now+pi5_aga_ticks_per_line;
+    pi5_native_cache_recycles=0;
+    pi5_native_exit_reason=0;
+    pi5_native_stopped=0;
+    pi5_native_stop_count=0;
+#endif
+    live_started=1u;
+    live_slices=0u;
+    live_errors=0u;
+    live_last_pc=KICK_ENTRY;
+    M68K_InitializeCache();
+    allocated=WRITER_VA;
+    heap_used=0u;
+}
+static int live_slice(uint8_t *result) {
+    if(!live_started)return 92;
+    result[88]='R';
+#if PI5_USE_NATIVE_MAINLOOP
+    /* Run the REAL Emu68 JIT dispatch loop for 4096 translated
+     * single-instruction units per quantum (v38 used 1024).
+     * Core3 chipset scheduling and RP1 USB are still outstanding.
+     */
+    const uint32_t old_pc=state.PC;
+    live_last_pc=old_pc;
+    if((old_pc&1u) || (old_pc>=CHIP_RAM_BYTES &&
+        !((old_pc>=KICK_ROM_E0 && old_pc<KICK_ROM_E0+0x80000u) ||
+          (old_pc>=KICK_ROM_F8 && old_pc<KICK_ROM_F8+0x80000u))))
+        live_errors=93u;
+    else {
+        /* Snapshot BE GPIO/MMIO only around bounded native CPU work. */
+        live_before_io();
+        pi5_native_exit_reason=0;
+        /* During Kickstart CIA init, commit PRA then DDRA in order.
+         * Resume the normal high-throughput 4096-insn path afterwards.
+         */
+        pi5_native_budget =
+            (state.PC>=UINT32_C(0x00f8015c) &&
+             state.PC<UINT32_C(0x00f80200)) ? 1u : PI5_MEASURED_BUDGET;
+        uint64_t cpu_before=pi5_now_ticks();
+        pi5_run_native_mainloop();
+        pi5_prof_cpu_ticks=pi5_now_ticks()-cpu_before;
+        live_after_io();
+        if(unsupported_test_calls || publish_error)live_errors=94u;
+        /* The original Emu68 uses a reclaimable TLSF JIT heap. The Pi5
+         * bring-up allocator is monotonic; when near exhaustion, MainLoop
+         * must yield BEFORE M68K_GetTranslationUnit's retry-forever path.
+         * Recreate its cache at a safe guest-block boundary.
+         */
+        if(pi5_native_exit_reason==2u ||
+           allocated>=WRITER_VA+JIT_BYTES-131072u ||
+           heap_used>=sizeof(heap)-65536u) {
+            allocated=WRITER_VA;
+            heap_used=0u;
+            state.JIT_UNIT_COUNT=0u;
+            M68K_InitializeCache();
+            pi5_native_cache_recycles++;
+        }
+        if(pi5_native_exit_reason==4u)live_errors=97u;
+        if(pi5_native_exit_reason!=1u &&
+           pi5_native_exit_reason!=2u &&
+           pi5_native_exit_reason!=3u &&
+           !live_errors)live_errors=96u;
+        /* AGA must advance against a hardware timer, not a fictitious
+         * per-16-insn cadence. Process at most 312 scanlines per return
+         * to bound latency; resync after very large clock overruns.
+         */
+        uint64_t now=0u;
+        __asm__ volatile("mrs %0,cntvct_el0":"=r"(now));
+        unsigned advanced=0u;
+        uint64_t aga_before=pi5_now_ticks();
+        while((int64_t)(now-pi5_aga_line_deadline)>=0 && advanced<312u) {
+            pi5_aga119_run_line(&live_aga);
+            pi5_aga_line_deadline+=pi5_aga_ticks_per_line;
+            advanced++;
+        }
+        if((int64_t)(now-pi5_aga_line_deadline)>=0)
+            pi5_aga_line_deadline=now+pi5_aga_ticks_per_line;
+        pi5_prof_aga_ticks=pi5_now_ticks()-aga_before;
+        state.INTF.AGA=(uint8_t)(live_aga.ipl & 7u);
+    }
+    live_slices++;
+    result[89]=(uint8_t)live_errors;
+    live_u32(result+92u,state.PC);
+    live_u32(result+96u,(uint32_t)state.INSN_COUNT);
+    live_u32(result+100u,live_slices);
+    live_u32(result+104u,old_pc);
+    live_u32(result+108u,live_last_pc);
+    live_u32(result+112u,live_aga.frames);
+    /* Publish only an actual completed original PiStormAGA framebuffer.
+     * BE returns to LE with AGA_HEAP physically cache-cleaned to PoC.
+     * No synthetic Kickstart output or fabricated pixels.
+     */
+    const uint32_t *aga_fb=pi5_aga119_framebuffer(&live_aga);
+    const uintptr_t aga_addr=(uintptr_t)aga_fb;
+    const uintptr_t aga_end=(uintptr_t)(AGA_HEAP_PA+AGA_HEAP_BYTES);
+    if(aga_fb &&
+       aga_addr>=(uintptr_t)AGA_HEAP_PA &&
+       aga_addr+800u*286u*4u<=aga_end) {
+        live_u32(result+36u,(uint32_t)aga_addr);
+        result[81]=(uint8_t)(aga_last_frame_had_data(live_aga.core)!=0);
+    } else {
+        live_u32(result+36u,0u);
+        result[81]=0u;
+    }
+    live_u32(result+116u,(uint32_t)(allocated-WRITER_VA));
+    live_u32(result+120u,pi5_native_cache_recycles);
+    result[86]=(uint8_t)pi5_native_exit_reason;
+    result[87]=(uint8_t)(pi5_native_stop_count & 255u);
+    return live_errors?(int)live_errors:0;
+#else
+    const uint32_t old_pc=live_cpu.pc;
+    for(unsigned step=0;step<LIVE_QUANTUM;step++) {
+        const uint32_t pc=live_cpu.pc;
+        live_last_pc=pc;
+        if((pc&1u)!=0u || (pc>=CHIP_RAM_BYTES &&
+            !((pc>=KICK_ROM_E0 && pc<KICK_ROM_E0+0x80000u) ||
+              (pc>=KICK_ROM_F8 && pc<KICK_ROM_F8+0x80000u)))) {
+            live_errors=93u;break;
+        }
+        /* Reclaim JIT memory between translated blocks: no stale
+         * pointers are retained when the source generation is reset. */
+        if(allocated>=WRITER_VA+JIT_BYTES-8192u ||
+           heap_used>=sizeof(heap)-16384u) {
+            clear(live_units,sizeof(live_units));
+            M68K_InitializeCache();
+            allocated=WRITER_VA;
+            heap_used=0u;
+        }
+        const unsigned slot=(pc>>1u)&(LIVE_CACHE_SLOTS-1u);
+        struct M68KTranslationUnit *unit=NULL;
+        if(live_units[slot].pc==pc)
+            unit=live_units[slot].unit;
+        if(!unit) {
+            unit=M68K_GetTranslationUnit((uint16_t*)(uintptr_t)pc);
+            if(!unit || !unit->mt_ARMInsnCnt ||
+               unit->mt_M68kInsnCnt!=1u || publish_error ||
+               unsupported_test_calls) {
+                live_errors=94u;break;
+            }
+            live_units[slot].pc=pc;
+            live_units[slot].unit=unit;
+        }
+        live_before_io();
+        pi5_run_kick_live(unit->mt_ARMEntryPoint,pc,&live_cpu);
+        live_after_io();
+        if(live_cpu.pc==pc && live_cpu.insns==0u) {
+            live_errors=95u;break;
+        }
+        if((step&15u)==15u)pi5_aga119_run_line(&live_aga);
+    }
+    live_slices++;
+    result[88]='R';
+    result[89]=(uint8_t)live_errors;
+    live_u32(result+92u,live_cpu.pc);
+    live_u32(result+96u,(uint32_t)live_cpu.insns);
+    live_u32(result+100u,live_slices);
+    live_u32(result+104u,old_pc);
+    live_u32(result+108u,live_last_pc);
+    live_u32(result+112u,live_aga.frames);
+    return live_errors?(int)live_errors:0;
+#endif
+}
+
+void *tlsf_malloc(void *pool,uintptr_t n){
+ (void)pool;
+ n=(n+63u)&~(uintptr_t)63u;
+ if(n>sizeof(heap)-heap_used)return NULL;
+ void *out=heap+heap_used;heap_used+=n;clear(out,n);return out;
+}
+void *tlsf_malloc_aligned(void *pool,uintptr_t n,uintptr_t align){
+ (void)pool;
+ if(align!=64u || n>JIT_BYTES)return NULL;
+ uintptr_t at=(allocated+63u)&~(uintptr_t)63u;
+ if(at<WRITER_VA || at>WRITER_VA+JIT_BYTES ||
+    n>WRITER_VA+JIT_BYTES-at)return NULL;
+ allocated=at+((n+63u)&~(uintptr_t)63u);
+ clear((void*)at,n);return (void*)at;
+}
+void *tlsf_realloc(void *pool,void *p,uintptr_t n){
+ (void)pool;return p&&n<=4096u?p:NULL;
+}
+void tlsf_free(void *pool,void *p){(void)pool;(void)p;}
+uintptr_t tlsf_get_free_size(void *pool){
+ (void)pool;return WRITER_VA+JIT_BYTES-allocated;
+}
+void M68K_PrintContext(void *ctx){(void)ctx;}
+void kprintf(const char *fmt,...){(void)fmt;}
+uint8_t cache_read_8(enum CacheType t,uint32_t a){
+ (void)t;return *(volatile uint8_t *)(uintptr_t)a;
+}
+uint16_t cache_read_16(enum CacheType t,uint32_t a){
+ (void)t;return *(volatile uint16_t *)(uintptr_t)a;
+}
+uint32_t cache_read_32(enum CacheType t,uint32_t a){
+ (void)t;return *(volatile uint32_t *)(uintptr_t)a;
+}
+uint64_t cache_read_64(enum CacheType t,uint32_t a){
+ (void)t;return *(volatile uint64_t *)(uintptr_t)a;
+}
+void arm_flush_dcache_for_jit(uintptr_t a,uint32_t n){
+ (void)a;(void)n;
+}
+void arm_flush_icache_for_jit(uintptr_t a,uint32_t n){
+ void *rx=NULL;
+ if(pi5_jit_publish_code(&region,(void*)(a&~EXEC_OR),n,1,&rx)!=0 ||
+    (uintptr_t)rx!=a)publish_error=1;
+}
+typedef struct {uint32_t d0,d1,pc,sr;uint64_t insns;} capture_t;
+extern void pi5_run_emulated_block(void*,uint32_t,capture_t*);
+extern void M68K_InitializeCache(void);
+extern struct M68KTranslationUnit *M68K_GetTranslationUnit(uint16_t*);
+extern struct M68KTranslationUnit *M68K_VerifyUnitCRC32(struct M68KTranslationUnit*);
+
+/* Keep the status buffer accessible before BE MMU, through BE MMU and
+ * after the return to LE. Fields are byte-written to avoid endian ambiguity.
+ * Bytes 0..8: original completion signature
+ * 10: last completed phase; 11: MMU reason; 12: guest opcode count;
+ * 13: generated ARM instruction count; 14: unsupported call count;
+ * 15: exact final error code.
+ * 16-35: D0, D1, PC, SR, committed instructions as BE wire u32 values.
+ */
+/* BE-mode 68K/AGA output directly to firmware HDMI.
+ * No LE/BE switch, no 10MiB per-slice cache clean. The framebuffer is
+ * GPU-shared, so publish only rows we actually drew to Point of Coherency.
+ */
+static void pi5_fb_flush(uint32_t y0,uint32_t y1) {
+    if(!pi5_fb_mapped || y1<=y0 || y1>pi5_fb_height)return;
+    uint64_t ctr=0;
+    __asm__ volatile("mrs %0,ctr_el0":"=r"(ctr));
+    uintptr_t line=(uintptr_t)4u<<((ctr>>16)&15u);
+    if(line<32u || line>2048u)return;
+    uintptr_t a=(pi5_fb_va+(uintptr_t)y0*pi5_fb_pitch)&~(line-1u);
+    uintptr_t end=pi5_fb_va+(uintptr_t)y1*pi5_fb_pitch;
+    for(;a<end;a+=line)__asm__ volatile("dc cvac,%0"::"r"(a):"memory");
+    __asm__ volatile("dsb sy":::"memory");
+}
+static void pi5_fb_pixel(uint32_t x,uint32_t y,uint32_t argb) {
+    if(!pi5_fb_mapped || x>=pi5_fb_width || y>=pi5_fb_height)return;
+    uintptr_t at=pi5_fb_va+(uintptr_t)y*pi5_fb_pitch+
+                  (uintptr_t)x*(pi5_fb_depth/8u);
+    uint8_t r=(uint8_t)(argb>>16),g=(uint8_t)(argb>>8),b=(uint8_t)argb;
+    if(pi5_fb_order==0u){uint8_t t=r;r=b;b=t;}
+    /* Emu68 is AArch64 BIG endian; BCM2712 scanout expects the byte
+     * ordering produced by the LE framebuffer console. Always write
+     * bytes explicitly to avoid R/B swaps and alpha corruption.
+     */
+    volatile uint8_t *out=(volatile uint8_t*)(uintptr_t)at;
+    if(pi5_fb_depth==16u) {
+        uint16_t c=(uint16_t)(((uint16_t)(r>>3)<<11)|
+                             ((uint16_t)(g>>2)<<5)|(b>>3));
+        out[0]=(uint8_t)c;
+        out[1]=(uint8_t)(c>>8);
+    } else {
+        out[0]=b;out[1]=g;out[2]=r;out[3]=0u;
+    }
+}
+static void pi5_fb_draw_aga(void) {
+    const uint32_t *src=pi5_aga119_framebuffer(&live_aga);
+    if(!src || !pi5_fb_mapped ||
+       pi5_fb_width<800u || pi5_fb_height<700u ||
+       !aga_last_frame_had_data(live_aga.core))return;
+    uint32_t left=(pi5_fb_width-800u)/2u;
+    const uint32_t top=112u,output_rows=572u;
+    if(top+output_rows>pi5_fb_height)return;
+    for(uint32_t y=0u;y<286u;y++) {
+        for(uint32_t x=0u;x<800u;x++) {
+            uint32_t v=src[(uintptr_t)y*800u+x];
+            pi5_fb_pixel(left+x,top+y*2u,v);
+            pi5_fb_pixel(left+x,top+y*2u+1u,v);
+        }
+    }
+    pi5_fb_flush(top,top+output_rows);
+    pi5_fb_presented_frames=live_aga.frames;
+}
+/* Compact BE-side hexadecimal 68K CPU readout. No serial cable needed.
+ * Uses the existing firmware HDMI buffer, above the chipset picture.
+ */
+static const uint8_t pi5_hexfont[16][7]={
+  {14,17,19,21,25,17,14}, {4,12,4,4,4,4,14},
+  {14,17,1,2,4,8,31}, {30,1,1,6,1,1,30},
+  {2,6,10,18,31,2,2}, {31,16,16,30,1,1,30},
+  {14,16,16,30,17,17,14}, {31,1,2,4,8,8,8},
+  {14,17,17,14,17,17,14}, {14,17,17,15,1,1,14},
+  {14,17,17,31,17,17,17}, {30,17,17,30,17,17,30},
+  {14,17,16,16,16,17,14}, {30,17,17,17,17,17,30},
+  {31,16,16,30,16,16,31}, {31,16,16,30,16,16,16}
+};
+static void pi5_fb_hex8(uint32_t x,uint32_t y,uint32_t v) {
+    const uint32_t ink=0x00f2f8ffu;
+    const uint32_t paper=0x0012223fu;
+    for(unsigned i=0;i<8u;i++) {
+        unsigned d=(v>>(28u-4u*i))&15u;
+        uint32_t dx=x+i*14u;
+        for(unsigned yy=0;yy<8u;yy++)
+            for(unsigned xx=0;xx<12u;xx++)
+                {
+                    uint32_t inkbit=(yy<7u&&xx<10u&&
+                        (pi5_hexfont[d][yy]&(1u<<(4u-xx/2u))))?ink:paper;
+                    pi5_fb_pixel(dx+xx,y+yy*2u,inkbit);
+                    pi5_fb_pixel(dx+xx,y+yy*2u+1u,inkbit);
+                }
+    }
+}
+/* 5x7 letters, only for HDMI diagnostics. Every field has its own
+ * name, and every 32-bit value is hexadecimal. Boot screen area y<110
+ * is independent of the original AGA framebuffer beginning at y=112.
+ * Single-core output cannot update if MainLoop never returns.
+ */
+static void pi5_diag_glyph(char c,uint8_t rows[7]) {
+    for(unsigned i=0;i<7u;i++)rows[i]=0u;
+#define GG(a,b,d,e,f,g,h) do {rows[0]=(a);rows[1]=(b);rows[2]=(d);rows[3]=(e);rows[4]=(f);rows[5]=(g);rows[6]=(h);} while(0)
+    switch(c) {
+    case 'A':GG(14,17,17,31,17,17,17);break;
+    case 'B':GG(30,17,17,30,17,17,30);break;
+    case 'C':GG(14,17,16,16,16,17,14);break;
+    case 'D':GG(30,17,17,17,17,17,30);break;
+    case 'E':GG(31,16,16,30,16,16,31);break;
+    case 'F':GG(31,16,16,30,16,16,16);break;
+    case 'G':GG(14,17,16,23,17,17,14);break;
+    case 'I':GG(14,4,4,4,4,4,14);break;
+    case 'J':GG(7,2,2,2,18,18,12);break;
+    case 'K':GG(17,18,20,24,20,18,17);break;
+    case 'L':GG(16,16,16,16,16,16,31);break;
+    case 'M':GG(17,27,21,21,17,17,17);break;
+    case 'N':GG(17,25,21,19,17,17,17);break;
+    case 'O':GG(14,17,17,17,17,17,14);break;
+    case 'P':GG(30,17,17,30,16,16,16);break;
+    case 'R':GG(30,17,17,30,20,18,17);break;
+    case 'S':GG(15,16,16,14,1,1,30);break;
+    case 'T':GG(31,4,4,4,4,4,4);break;
+    case 'U':GG(17,17,17,17,17,17,14);break;
+    case 'V':GG(17,17,17,17,17,10,4);break;
+    case '0':GG(14,17,19,21,25,17,14);break;
+    case '1':GG(4,12,4,4,4,4,14);break;
+    case '2':GG(14,17,1,2,4,8,31);break;
+    case '5':GG(31,16,16,30,1,1,30);break;
+    case ' ':break;
+    default: GG(31,17,2,4,4,0,4);break;
+    }
+#undef GG
+}
+static void pi5_fb_diag_field(uint32_t x,uint32_t y,const char *tag,uint32_t value) {
+    const uint32_t fg=0x00e0eafd, bg=0x0012223f;
+    for(unsigned n=0;n<3u;n++) {
+        char c=tag[n];
+        if(!c)break;
+        uint8_t bits[7];
+        pi5_diag_glyph(c,bits);
+        for(unsigned yy=0u;yy<16u;yy++)
+            for(unsigned xx=0u;xx<12u;xx++) {
+                uint32_t bit=yy<14u&&xx<10u&&
+                    (bits[yy/2u]&(1u<<(4u-xx/2u)));
+                pi5_fb_pixel(x+n*12u+xx,y+yy,bit?fg:bg);
+            }
+    }
+    pi5_fb_hex8(x+38u,y,value);
+}
+static void pi5_fb_live_monitor(void) {
+    if(!pi5_fb_mapped || pi5_fb_width<640u || pi5_fb_height<620u)return;
+    uint64_t tick=0u,sctlr=0u;
+    __asm__ volatile("mrs %0,cntvct_el0":"=r"(tick));
+    __asm__ volatile("mrs %0,sctlr_el1":"=r"(sctlr));
+    uint32_t sec=(pi5_clock_hz && tick>=pi5_start_ticks)?
+        (uint32_t)((tick-pi5_start_ticks)/pi5_clock_hz):0u;
+    const uint32_t x0=8u,x1=214u,x2=420u;
+    pi5_fb_diag_field(x0,2u,"PC ",state.PC);
+    pi5_fb_diag_field(x1,2u,"INS",(uint32_t)state.INSN_COUNT);
+    pi5_fb_diag_field(x2,2u,"FRM",live_aga.frames);
+    pi5_fb_diag_field(x0,19u,"SEC",sec);
+    pi5_fb_diag_field(x1,19u,"DSP",pi5_native_dispatch_calls);
+    pi5_fb_diag_field(x2,19u,"SLI",live_slices);
+    pi5_fb_diag_field(x0,36u,"D1 ",state.D[1].u32);
+    pi5_fb_diag_field(x1,36u,"D2 ",state.D[2].u32);
+    pi5_fb_diag_field(x2,36u,"D5 ",state.D[5].u32);
+    pi5_fb_diag_field(x0,53u,"A0 ",state.A[0].u32);
+    pi5_fb_diag_field(x1,53u,"SR ",state.SR);
+    pi5_fb_diag_field(x2,53u,"SCT",(uint32_t)sctlr);
+    pi5_fb_diag_field(x0,70u,"BLK",pi5_native_last_unit_pc);
+    pi5_fb_diag_field(x1,70u,"LEN",pi5_native_last_unit_len);
+    pi5_fb_diag_field(x2,70u,"BUD",PI5_MEASURED_BUDGET);
+    pi5_fb_diag_field(x0,87u,"CPU",pi5_ticks_us(pi5_prof_cpu_ticks));
+    pi5_fb_diag_field(x1,87u,"AGA",pi5_ticks_us(pi5_prof_aga_ticks));
+    pi5_fb_diag_field(x2,87u,"VID",pi5_ticks_us(pi5_prof_video_ticks));
+    pi5_fb_flush(4u,104u);
+}
+static void pi5_fb_heart(void) {
+    /* Two independently updating coloured bars below the debug banner.
+     * They indicate that native CPU slices and chipset frames continue,
+     * even if Kickstart has not yet configured any bitplanes. */
+    if(!pi5_fb_mapped || pi5_fb_width<640u)return;
+    uint32_t x=10u+(pi5_fb_heartbeat&255u)*2u;
+    uint32_t y=96u;
+    for(uint32_t i=0;i<8u;i++)
+        for(uint32_t j=0;j<8u;j++)
+            pi5_fb_pixel(x+i,y+j,0xff30ddffu);
+    pi5_fb_flush(y,y+8u);
+    pi5_fb_heartbeat++;
+}
+/* Runs forever inside ONE native Emu68 BE MMU environment. The BE CPU
+ * and original PiStormAGA 1.119 core are serviced on each quantum.
+ * This is a cooperative single-core runtime, NOT the final multicore port.
+ */
+static int pi5_be_native_runtime(uint8_t *report) {
+    uint32_t prev_frame=live_aga.frames;
+    uint32_t prev_pc=0u;
+    uint32_t unchanged=0u;
+    uint32_t monitor_ticks=0u;
+    pi5_fb_live_monitor();
+    for(;;) {
+        int ret=live_slice(report);
+        if((++monitor_ticks&127u)==0u)pi5_fb_live_monitor();
+        if(ret!=0) {
+            /* Leave exception to existing on-screen red FAIL path by
+             * performing normal BE->LE return only for genuine failure. */
+            report[89]=(uint8_t)ret;
+            return ret;
+        }
+        if(live_aga.frames!=prev_frame) {
+            prev_frame=live_aga.frames;
+            uint64_t video_before=pi5_now_ticks();
+            pi5_fb_draw_aga();
+            pi5_fb_live_monitor();
+            pi5_fb_heart();
+            pi5_prof_video_ticks=pi5_now_ticks()-video_before;
+        }
+        if(state.PC==prev_pc)unchanged++;
+        else unchanged=0;
+        prev_pc=state.PC;
+        /* Cooperative 68K STOP is expected; IRQ is serviced when AGA
+         * has advanced. Do not treat a STOP as guest CPU activity. */
+        if(unchanged>200000u) {
+            report[89]=0x98u;
+            return 0x98;
+        }
+    }
+}
+
+__attribute__((section(".text.be_entry"),used))
+int emu68_be_entry(uint8_t *result, uintptr_t rom_pa, uint32_t rom_bytes) {
+#define aga live_aga
+    if(!result) return 1;
+    result[10]=1u;result[0]='B';
+    volatile uint32_t mark=UINT32_C(0x11223344);
+    if(*(volatile const uint8_t *)&mark != 0x11u) {
+        result[15]=2u;return 2;
+    }
+    result[1]='E';result[10]=2u;
+    /* v0.10: turn on the real BE MMU, validate identity mapping and
+     * return through the normal cache-clean and MMU-off sequence.
+     * No invented Kickstart output; hardware test only. */
+    if(result[127]!=0u) goto normal_be_execution;
+    result[10]=0x61u;
+    int probe=be_mmu_setup((uintptr_t)result,rom_pa,rom_bytes);
+    if(probe) {
+        be_restore_le_vectors();
+        result[11]=(uint8_t)probe;
+        result[15]=(uint8_t)(20+probe);
+        return 20+probe;
+    }
+    result[10]=0x62u;
+    volatile uint32_t *mmu_probe_chip=(volatile uint32_t *)(uintptr_t)CHIP_RAM_PA;
+    mmu_probe_chip[1]=UINT32_C(0x638bc0de);
+    if(mmu_probe_chip[1]!=UINT32_C(0x638bc0de)) {
+        result[15]=0x63u;
+        be_mmu_off(result);
+        return 0x63;
+    }
+    result[0]='B';result[1]='E';result[2]='M';result[3]='O';
+    result[10]=0x63u;
+    be_clean_report_to_poc((const uint8_t *)(uintptr_t)CHIP_RAM_PA,64u);
+    be_mmu_off(result);
+    return 0;
+normal_be_execution:
+    /* Second bridge entry is permanent. Report fields arrive in BE wire
+     * format independently of the C compiler's endianness.
+     * fb: PA[24],SIZE[28],PITCH[32],WIDTH[36],HEIGHT[40],DEPTH[44],
+     * ORDER[45], entry magic[126]. */
+    if(result[126]==FB_ENTRY_MAGIC) {
+        pi5_fb_pa=pi5_wire32(result+24u);
+        pi5_fb_size=pi5_wire32(result+28u);
+        pi5_fb_pitch=pi5_wire32(result+32u);
+        pi5_fb_width=pi5_wire32(result+36u);
+        pi5_fb_height=pi5_wire32(result+40u);
+        pi5_fb_depth=result[44];
+        pi5_fb_order=result[45];
+    }
+    int err=be_mmu_setup((uintptr_t)result,rom_pa,rom_bytes);
+    if(err) {
+        result[11]=(uint8_t)err;
+        result[15]=(uint8_t)(20+err);
+        return 20+err;
+    }
+    if(live_started && result[126]==FB_ENTRY_MAGIC) {
+        /* No more per-quantum BE/LE transitions and giant DRAM flushes. */
+        int fault=pi5_be_native_runtime(result);
+        result[15]=(uint8_t)fault;
+        be_mmu_off(result);
+        return fault;
+    }
+    if(live_started) {
+        int live_status=live_slice(result);
+        be_clean_report_to_poc((const uint8_t*)(uintptr_t)__be_start,
+                              (uint32_t)((uintptr_t)__be_end-(uintptr_t)__be_start));
+        be_clean_report_to_poc((const uint8_t*)(uintptr_t)CHIP_RAM_PA,CHIP_RAM_BYTES);
+        be_clean_report_to_poc((const uint8_t*)(uintptr_t)AGA_HEAP_PA,AGA_HEAP_BYTES);
+        result[15]=(uint8_t)live_status;
+        be_mmu_off(result);
+        return live_status;
+    }
+    result[2]='M';result[10]=3u;
+    allocated=WRITER_VA;
+    heap_used=0;
+    clear(&state,sizeof(state));
+    state.JIT_CONTROL=(4u<<JCCB_INSN_DEPTH);
+    state.JIT_CONTROL2=0;
+    result[10]=4u;
+    if(pi5_jit_region_init(&region,WRITER_VA,EXEC_VA,
+                          JIT_BYTES,PAGE_BYTES,1u)!=0) {
+        err=31;goto end;
+    }
+    result[10]=5u;
+    uint16_t *ops=(uint16_t*)(uintptr_t)GUEST_VA;
+    ops[0]=0x7005;
+    ops[1]=0x7207;
+    ops[2]=0x5280;
+    ops[3]=0x7209;
+    result[10]=6u;
+    M68K_InitializeCache();
+    struct M68KTranslationUnit *unit=M68K_GetTranslationUnit(ops);
+    result[10]=7u;
+    if(!unit) { err=32;goto end; }
+    result[12]=(uint8_t)unit->mt_M68kInsnCnt;
+    result[13]=(uint8_t)unit->mt_ARMInsnCnt;
+    if(unit->mt_M68kInsnCnt!=4u) {err=36;goto end;}
+    if(unit->mt_ARMInsnCnt==0u) {err=37;goto end;}
+    if((uintptr_t)unit->mt_ARMEntryPoint!=
+       ((uintptr_t)&unit->mt_ARMCode[0]|EXEC_OR)) {err=38;goto end;}
+    if(publish_error) {err=39;goto end;}
+    result[3]='T';result[10]=8u;
+    capture_t c={0};
+    c.sr=SR_X;
+    pi5_run_emulated_block(unit->mt_ARMEntryPoint,(uint32_t)GUEST_VA,&c);
+    report_u32(result+16u,c.d0);
+    report_u32(result+20u,c.d1);
+    report_u32(result+24u,c.pc);
+    report_u32(result+28u,c.sr);
+    report_u32(result+32u,(uint32_t)c.insns);
+    result[10]=9u;
+    if(c.d0!=6u||c.d1!=9u) {err=33;goto end;}
+    if(c.pc!=GUEST_VA+8u||c.insns!=4u) {err=40;goto end;}
+    if((c.sr&SR_CCR)!=0u) {err=41;goto end;}
+    /* Pi3 architecture integration: call the REAL Emu68 MainLoop in its
+     * supported exit condition (PC=0), proving its original register
+     * load/save routines and native JIT dispatch link correctly.
+     * This smoke-test is NOT a full Kickstart execution yet.
+     */
+    {
+        extern void pi5_run_native_mainloop(void);
+        uint32_t saved_pc=state.PC;
+        uint16_t saved_sr=state.SR;
+        uint32_t saved_cacr=state.CACR;
+        state.PC=0u;
+        state.SR=SR_S|SR_IPL;
+        state.CACR=0u;
+        pi5_run_native_mainloop();
+        if(state.PC!=0u) {err=74;goto end;}
+        state.PC=saved_pc;
+        state.SR=saved_sr;
+        state.CACR=saved_cacr;
+        result[84]=0x29u; /* REAL MainLoop has executed and exited */
+    }
+
+    result[4]='J';
+    if(M68K_VerifyUnitCRC32(unit)!=unit) {err=34;goto end;}
+    result[5]='C';result[10]=10u;
+    result[14]=(uint8_t)unsupported_test_calls;
+    if(unsupported_test_calls!=0u) {err=35;goto end;}
+    result[6]='6';result[7]='9';result[8]='P';result[10]=11u;
+    /* Native Kickstart ROM stage: actual 1MiB E0/F8 guest address map.
+     * The first real ROM instruction at $F800D2 is LEA.W $0400,A7.
+     * Execute ONE genuine translated instruction only. It is currently
+     * unsafe to run arbitrary subsequent ROM code without 68K exception
+     * vectors and a Paula/CIA/AGA chipset; never invent a boot success.
+     */
+    result[40]=1u;
+    if(*(volatile const uint32_t *)(uintptr_t)KICK_ROM_F8!=0x11144ef9u ||
+       *(volatile const uint32_t *)(uintptr_t)KICK_ROM_E0!=0x11144ef9u ||
+       *(volatile const uint32_t *)(uintptr_t)(KICK_ROM_F8+4u)!=KICK_ENTRY ||
+       *(volatile const uint16_t *)(uintptr_t)KICK_ENTRY!=0x4ff8u ||
+       *(volatile const uint16_t *)(uintptr_t)(KICK_ENTRY+2u)!=0x0400u) {
+        err=50;goto end;
+    }
+    result[40]=2u;
+    report_u32(result+44u,KICK_ENTRY);
+    state.JIT_CONTROL=(1u<<JCCB_INSN_DEPTH);
+    M68K_InitializeCache();
+    struct M68KTranslationUnit *kick =
+         M68K_GetTranslationUnit((uint16_t *)(uintptr_t)KICK_ENTRY);
+    result[40]=3u;
+    if(!kick){err=51;goto end;}
+    result[41]=(uint8_t)kick->mt_M68kInsnCnt;
+    result[42]=(uint8_t)kick->mt_ARMInsnCnt;
+    if(kick->mt_M68kInsnCnt!=1u || kick->mt_ARMInsnCnt==0u ||
+       kick->mt_M68kAddress!=KICK_ENTRY ||
+       (uintptr_t)kick->mt_ARMEntryPoint!=
+         ((uintptr_t)&kick->mt_ARMCode[0]|EXEC_OR) || publish_error) {
+        err=52;goto end;
+    }
+    if(unsupported_test_calls!=0u){err=53;goto end;}
+    result[40]=4u;
+    typedef struct {uint32_t d0,d1,pc,sr;uint64_t insns;uint32_t a7;} kick_capture_t;
+    extern void pi5_run_kick_single_block(void*,uint32_t,kick_capture_t*);
+    kick_capture_t kc={0};
+    kc.sr=SR_S|SR_IPL;
+    pi5_run_kick_single_block(kick->mt_ARMEntryPoint,KICK_ENTRY,&kc);
+    report_u32(result+48u,kc.pc);
+    report_u32(result+52u,kc.a7);
+    report_u32(result+56u,(uint32_t)kc.insns);
+    result[40]=5u;
+    if(kc.a7!=0x400u || kc.pc!=KICK_ENTRY+4u || kc.insns!=1u) {
+        err=54;goto end;
+    }
+    if(M68K_VerifyUnitCRC32(kick)!=kick ||
+       unsupported_test_calls!=0u){err=55;goto end;}
+    result[40]=6u;result[60]='K';
+    /* Stage 12: connect actual PiStormAGA 1.119 original AGA core
+     * with physical Chip RAM 2MiB, DF0: SysInfo ADF and HID adapters.
+     * Emu68 JIT is retained; 68K exception dispatch is NOT yet wired,
+     * so this is a deterministic chipset/boot-media integration gate.
+     */
+    result[64]=1u;
+    /* live_aga survives execution quanta */
+    const uint8_t *adf=(const uint8_t*)(uintptr_t)SYSINFO_ADF_PA;
+    if(adf[0]!='D' || adf[1]!='O' || adf[2]!='S' || adf[3]!=0 ||
+       adf[880u*512u]!=0 || adf[880u*512u+3u]!=2u) {
+        err=60;goto end;
+    }
+    result[64]=2u;
+    /* Remove uninitialized physical RAM state before exposing guest
+     * 68K Chip RAM to the original PiStormAGA bus-master core.
+     */
+    for(uint32_t n=0;n<CHIP_RAM_BYTES;n++)
+        ((volatile uint8_t*)(uintptr_t)CHIP_RAM_PA)[n]=0u;
+    if(pi5_aga119_init(&aga,(uint8_t*)(uintptr_t)CHIP_RAM_PA,
+                       CHIP_RAM_BYTES,0,1)!=0 || !aga.core) {
+        err=61;goto end;
+    }
+    result[64]=3u;
+    if(pi5_aga119_insert_adf(&aga,0,adf,SYSINFO_ADF_BYTES,1)!=0 ||
+       !aga_disk_inserted(aga.core,0)) {
+        err=62;goto end;
+    }
+    result[65]=1u;
+    result[64]=4u;
+    pi5_aga119_ciab_prb(&aga,0xf7u);
+    uint8_t disk_status=0;
+    if(!pi5_aga119_ciaa_pra_disk(&aga,&disk_status) ||
+       (disk_status&0x18u)!=0u) {
+        err=63;goto end;
+    }
+    /* Test no synthetic cursor movements or button presses: HID report
+     * counters remain zero until a real RP1 USB host sends reports.
+     */
+    if(pi5_aga119_mouse_joy0dat(&aga)!=0u || aga.mouse.packets!=0u) {
+        err=64;goto end;
+    }
+    result[68]=0u;
+    report_u32(result+72u,pi5_aga119_mouse_joy0dat(&aga));
+    report_u32(result+76u,aga.chip_bytes);
+    result[64]=5u;
+    /* Actual original PiStormAGA 1.119 Paula disk DMA self-test:
+     * motor latched on SEL0 falling edge; DMA needs both DMACON master
+     * and disk enable; DSKLEN must be written twice to start.
+     * Destination offset 0x1000 is the guest's 68K Chip RAM at PA32MiB.
+     */
+    pi5_aga119_ciab_prb(&aga,0xffu);
+    pi5_aga119_ciab_prb(&aga,0x77u);
+    if(pi5_aga119_trap_write(&aga,0xdff096u,2,0x8210u)!=1 ||
+       pi5_aga119_trap_write(&aga,0xdff020u,2,0u)!=1 ||
+       pi5_aga119_trap_write(&aga,0xdff022u,2,0x1000u)!=1 ||
+       pi5_aga119_trap_write(&aga,0xdff024u,2,0x8008u)!=1 ||
+       pi5_aga119_trap_write(&aga,0xdff024u,2,0x8008u)!=1){
+        err=70;goto end;
+    }
+    for(unsigned n=0;n<30u;n++)pi5_aga119_run_line(&aga);
+    const volatile uint8_t *chip=(const volatile uint8_t*)(uintptr_t)CHIP_RAM_PA;
+    if(!(chip[0x1000u] || chip[0x1001u]) ||
+       !(pi5_aga119_custom_read(&aga,0xdff01eu,2)&0x0002u)){
+        err=71;goto end;
+    }
+    result[80]=1u; /* TRUE SysInfo ADF donor Paula disk DMA completed */
+    /* Hardware-report decoder is wired, but there is no RP1 USB host
+     * source on this version. Confirm invalid reports are rejected:
+     * do not synthesize mouse movement or report physical mouse success.
+     */
+    if(pi5_aga119_hid_mouse(&aga,0,0)!=-2 ||
+       aga.mouse.packets!=0u){err=67;goto end;}
+    uint64_t aga_intena=0;
+    if(!pi5_aga119_trap_read(&aga,0xdff01cu,2,&aga_intena)){
+        err=68;goto end;
+    }
+    int16_t paula_audio[32];
+    if(pi5_aga119_paula_pull(&aga,paula_audio,16,44100)!=16){
+        err=69;goto end;
+    }
+    /* Exercise the actual donor's AGA beam/Copper/Paula/ADF timing. */
+    pi5_aga119_run_frame(&aga);
+    if(aga.frames==0u || aga.elapsed_cck==0u) {
+        err=65;goto end;
+    }
+    result[66]=(uint8_t)(aga.frames>255u?255u:aga.frames);
+    result[67]=(uint8_t)(aga.ipl&0xffu);
+    if(!pi5_aga119_framebuffer(&aga)) {
+        err=66;goto end;
+    }
+    result[64]=6u;
+    /* Pi3 Emu68 main loop execution validation, not merely symbol linking:
+     * Run 68K MOVEQ #5,D0 ; ADDQ.L #1,D0 ; JMP $00000000
+     * against a separate 4K guest program page (GUEST_VA+0x100).
+     * Emu68 MainLoop normally exits if PC becomes zero on standalone
+     * builds, allowing us to check 68K registers without an interpreter.
+     * Never claim Kickstart has booted from this bounded native smoke.
+     */
+    {
+        volatile uint16_t *native=(volatile uint16_t *)(uintptr_t)(GUEST_VA+0x100u);
+        native[0]=0x7005u; /* MOVEQ #5,D0 */
+        native[1]=0x5280u; /* ADDQ.L #1,D0 */
+        native[2]=0x4ef9u; /* JMP absolute long */
+        native[3]=0u; native[4]=0u;
+        state.JIT_CONTROL=(3u<<JCCB_INSN_DEPTH);
+        state.JIT_CONTROL2=0u;
+        state.PC=(uint32_t)(GUEST_VA+0x100u);
+        state.SR=SR_S;
+        state.CACR=0u;
+        state.D[0].u32=0u;
+        state.A[7].u32=0x400u;
+        state.ISP.u32=0x400u;
+        state.INSN_COUNT=0u;
+        allocated=WRITER_VA;
+        heap_used=0u;
+        M68K_InitializeCache();
+        __asm__ volatile("dsb sy" ::: "memory");
+        pi5_native_budget=8192u; /* bounded 68K synthetic instruction test */
+        pi5_run_native_mainloop();
+        report_u32(result+116u,state.D[0].u32);
+        report_u32(result+120u,state.PC);
+        /* report[127] controls live-slice entry: do not overwrite it. */
+        if(state.D[0].u32!=6u || state.PC!=0u ||
+           state.INSN_COUNT<3u || unsupported_test_calls!=0u) {
+            err=75;goto end;
+        }
+        result[85]=0x30u; /* genuine Emu68 MainLoop executed 68K code */
+    }
+    live_start();
+    result[88]='B'; /* genuine native CPU ready, not a fake Kickstart screen */
+    err=0;
+end:
+    result[14]=(uint8_t)unsupported_test_calls;
+    result[15]=(uint8_t)err;
+    if(live_started) {
+        be_clean_report_to_poc((const uint8_t*)(uintptr_t)__be_start,
+                              (uint32_t)((uintptr_t)__be_end-(uintptr_t)__be_start));
+        be_clean_report_to_poc((const uint8_t*)(uintptr_t)CHIP_RAM_PA,CHIP_RAM_BYTES);
+        be_clean_report_to_poc((const uint8_t*)(uintptr_t)AGA_HEAP_PA,AGA_HEAP_BYTES);
+    }
+    be_mmu_off(result);
+    return err;
+}

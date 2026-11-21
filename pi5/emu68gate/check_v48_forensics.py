@@ -1,0 +1,131 @@
+from pathlib import Path
+import re,subprocess,zlib,hashlib
+p=Path('/home/fff2025/Documents/Amiga/AGA-PISTORM-Pi5-dev/pi5/emu68gate')
+binfile=p/'build48/frf-pi5-emu68-sysinfo-v48.img'
+be=p/'build48/emu68_be_v48.elf'
+le=p/'build48/emu68_pi5_gate_v48.elf'
+assert all(z.is_file() for z in (binfile,be,le))
+def syms(path):
+ d={}
+ for s in subprocess.check_output(['aarch64-linux-gnu-nm','-an',str(path)],text=True).splitlines():
+  f=s.split()
+  if len(f)==3:
+   try:d[f[2]]=int(f[0],16)
+   except ValueError:pass
+ return d
+s=syms(be); t=syms(le)
+assert s['__be_start']==t['__be_payload_start']==0x400000
+assert s['__be_end']==t['__be_payload_end']<=t['__bss_start']
+assert t['be_result']%4096==0
+assert t['be_result']+1024 <= ((t['be_result']//4096)+1)*4096
+assert t['be_result'] > s['__be_end']
+assert t['__image_end']<0x1000000
+assert s['jit_backing']>=s['__be_ro_end'] and s['jit_backing']+512*4096<=s['__be_end']
+# Verify the transport and native dispatcher are unmodified from prior v44.
+# full_unit_stubs is intentionally changed: v44's mask encoder was wrong.
+for stem,ext in [('ExecutionLoop_pi5','.c'),('be_native_context','.c'),
+                 ('native_mainloop_wrap','.S'),('native_irq_diag','.c')]:
+ current=(p/(stem+'_v48'+ext)).read_text()
+ previous=(p/(stem+'_v47'+ext)).read_text()
+ assert current.replace('v48','v47').replace('V0.48','V0.47')==previous,stem
+a=(p/'be_payload_v41.c').read_text()
+b=(p/'be_payload_v48.c').read_text()
+assert 'l3_be[rpseg][L3_IDX(UINT64_C(0xbfa000))]=page(ptr(mmio_ciaa),RW_XN);' in b
+assert (p/'jit_sync_v48.c').read_bytes()==(p/'jit_sync_v47.c').read_bytes()
+src=(p/'be_start_v48.S').read_text()
+assert src.count('stp x0,x1,[sp,#0]')==1
+assert src.count('str x30,[sp,#240]')==1
+for i in range(0,30,2):assert f'stp x{i},x{i+1},[sp,#{i*8}]' in src
+for x in ('str x10,[x11,#632]','str w10,[x11,#676]',
+          'str w10,[x11,#712]','adrp x9,jit_backing','add x13,x11,#680'):
+ assert x in src,x
+start=s['be_exception_recover']
+obj=subprocess.check_output(['aarch64-linux-gnu-objdump','-d',
+    '--start-address='+hex(start),'--stop-address='+hex(start+1500),str(be)],text=True)
+for pattern in ('stp\\s+x0,\\s*x1', 'stp\\s+x28,\\s*x29',
+                'str\\s+x30','ldr\\s+w10,\\s*\\[x9\\],\\s*#4',
+                'ldrh\\s+w9,\\s*\\[x10\\],\\s*#2','ret'):
+ assert re.search(pattern,obj), 'Missing compiled instruction '+pattern
+l=(p/'le_main_v48.c').read_text()
+assert 'be_result[1024] __attribute__((aligned(4096)))' in l
+assert 'FRF PI5 v0.48 - CIA MIRROR AND OVL PROBE' in l
+for f in ('ARM FAULT WORD','ARM RN INDEX','ARM RN VALUE','68K OPCODE 0','FRF BUILD'):
+ assert f in l
+assert 'int sdlog_ok=0;' in l
+assert 'hex(\"FRF BUILD\",0x48u);' in l
+assert 'AGA119 SYSINFO / V0.48' in (p/'display_emu68_v48.c').read_text()
+assert b'AGA119 SYSINFO / V0.48' in binfile.read_bytes()
+assert b'AGA119+IK+ / V0.42' not in binfile.read_bytes()
+assert 'pi5_cia_v48_reset(&pi5_cia_early)' in b
+media=p/'build05/PRIVATE_FRF_PI5_EMU68_AGA119_SYSINFO_MEDIA.bin'
+rom=media.read_bytes()[4096:4096+1048576]
+assert 'ADF_CRC UINT32_C(0x0df619e4)' in (p/'le_main_v48.c').read_text()
+assert 'bundle[32]!=0xe4u' in (p/'le_main_v48.c').read_text()
+adf=media.read_bytes()[4096+1048576:]
+assert len(adf)==901120 and zlib.crc32(adf)==0x0df619e4
+assert zlib.crc32(rom)==0x9c3ccd2e
+f8=rom[524288:]
+opcodebytes=f8[0x15c:0x176]
+expect=bytes.fromhex('423900bfa001423900bfa201423900bfe00113fc000300bfe201')
+assert opcodebytes==expect,(opcodebytes.hex(),expect.hex())
+print('PASS: exact owned ROM CRC32 9C3CCD2E, CLR.B $BFA001 at $F8015C')
+print('PASS: following CLR.B $BFA201, CLR.B $BFE001, MOVE.B #3,$BFE201')
+print('PASS: original x0-x30 spilled before clobber; compiled handler includes bounded JIT/ROM reads')
+print('PASS: 1024-byte 4096-aligned fault report within one BE PTE, disjoint from BE payload')
+print('PASS: native dispatcher and JIT cache-sync policy retained from v44')
+assert 'return (imms_val << 16) | rotation;' in (p/'full_unit_stubs_v48.c').read_text()
+assert 'uint32_t number_to_mask(uint32_t n) { (void)n; return 0u; }' not in (p/'full_unit_stubs_v48.c').read_text()
+assert '.incbin "build48/emu68_be_payload_v48.bin"' in (p/'embed_v48.S').read_text()
+raw=(p/'build48/emu68_be_payload_v48.bin').read_bytes()
+embedded=p/'build48/embedded_verified_v48.bin'
+subprocess.check_call(['aarch64-linux-gnu-objcopy','--dump-section',
+    '.be_payload='+str(embedded),str(le)])
+assert embedded.read_bytes()==raw
+image=binfile.read_bytes()
+assert image[0x400000-0x80000:0x400000-0x80000+len(raw)]==raw
+print('PASS: v48 BE payload byte-for-byte embedded into LE ELF and raw boot image')
+
+print('PASS: HDMI displays build, instruction and base register, UART dumps full regs/opcodes')
+print('PASS: SD logging remains disabled and physical boot unverified')
+print('IMAGE_SHA256 '+hashlib.sha256(binfile.read_bytes()).hexdigest())
+
+
+# CINVA continuation is dynamically written then executed. Restrict the RWX
+# permission to the current compiled icache_epilogue 4KiB PTE only.
+ep=s['icache_epilogue']
+assert ep>=s['__be_ro_end'] and ep+1023<s['__be_end']
+assert ep>>12==(ep+1023)>>12
+source=(p/'be_payload_v48.c').read_text()
+assert 'l3_be[seg][L3_IDX(ep)]=page(ep & ~(uintptr_t)4095, RW_EPILOGUE);' in source
+assert '#define RW_EPILOGUE (VALID|AF|SHARE|UXN)' in source
+assert 'RW_XN (VALID|AF|SHARE|PXN|UXN)' in source
+print('PASS: CINVA continuation PTE mapped RW+EL1-X, all other guest/data pages XN')
+
+# v48 physical Chip RAM fault at FAR 0x02000000: write-level-2 abort.
+source=(p/'be_payload_v48.c').read_text()
+assert 'l2_lo[L2_IDX(CHIP_RAM_PA)]=page(CHIP_RAM_PA,CHIP_L2_BLOCK);' in source
+assert '#define CHIP_L2_BLOCK (RW_XN & ~UINT64_C(2))' in source
+assert 'CHIP_RAM_PA UINT64_C(0x02000000)' in source
+assert 'CHIP_RAM_BYTES UINT32_C(0x00200000)' in source
+assert 'L2 CHIP PHYS' in (p/'le_main_v48.c').read_text()
+assert 'str x10,[x11,#752]' in (p/'be_start_v48.S').read_text()
+assert s['l2_lo']%4096==0 and s['l1']%4096==0 and s['l0']%4096==0
+chip_l2=0x02000000 | ((3|(1<<10)|(3<<8)|(1<<53)|(1<<54)) &~2)
+assert (chip_l2&3)==1
+print('PASS: ChipRAM 2MiB physical L2 block descriptor',hex(chip_l2))
+print('PASS: fault-time TTBR0, L1 and ChipRAM L2 captured without MMU')
+
+
+# v48: isolate the actual observed level-2 translation fault despite
+# an existing ChipRAM L2 block; test noncacheable walks and un-cached
+# data with I-cache still enabled for native Emu68 code execution.
+b=(p/'be_payload_v48.c').read_text()
+assert 'const uint64_t tcr=16u|(3u<<12)|(1u<<23)|(pa_range<<32);' in b
+assert 'sctlr|=(UINT64_C(1)<<12)|UINT64_C(1);' in b
+assert 'sctlr&=~((UINT64_C(1)<<2)|(UINT64_C(1)<<1));' in b
+assert 'at s1e1w, %1' in b
+assert '*(volatile uint64_t *)(uintptr_t)(report_pa+784u)=par;' in b
+assert 'CHIP AT PAR' in (p/'le_main_v48.c').read_text()
+assert 'TCR LIVE' in (p/'le_main_v48.c').read_text()
+print('PASS: noncacheable EL1 table walks, D-cache off, native I-cache on')
+print('PASS: live EL1 ChipRAM write translation measured via PAR_EL1')

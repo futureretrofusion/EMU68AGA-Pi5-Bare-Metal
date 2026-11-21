@@ -1,0 +1,11 @@
+# ARM64 user-mode ABI regression. Shares the EXACT macro with the
+# real Pi5 bare-metal BE entry bridge; no privileged EL1 registers used.
+CROSS ?= aarch64-linux-gnu-
+CC := $(CROSS)gcc
+.PHONY: test
+build06:
+	mkdir -p build06
+build06/test_bridge_abi_v06: test_bridge_abi_v06.c test_bridge_abi_v06.S be_abi_forward_v06.inc | build06
+	$(CC) -O2 -Wall -Wextra -Werror -static test_bridge_abi_v06.c test_bridge_abi_v06.S -o $@
+test: build06/test_bridge_abi_v06
+	qemu-aarch64 ./build06/test_bridge_abi_v06

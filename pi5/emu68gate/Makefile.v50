@@ -1,0 +1,98 @@
+# FRF Pi 5 - native Emu68 AGA 1.119 AArch64 BIG-ENDIAN JIT hardware gate.
+# Does NOT link E-UAE CPUEMU_6 or touch Pi3/Pi4 sources.
+CROSS ?= aarch64-linux-gnu-
+CC := $(CROSS)gcc
+OBJCOPY := $(CROSS)objcopy
+READELF := $(CROSS)readelf
+DONOR := ../../.donors/emu68-aga119
+JIT_OBJS := $(filter-out ../jit/build/cache.o ../jit/build/ExecutionLoop.o,$(wildcard ../jit/build/*.o))
+BEFLAGS := -O2 -g0 -mstrict-align -mbig-endian -march=armv8-a+crc -std=gnu11 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -Wall -Wextra -I$(DONOR)/include -I../jit -DAGA_PISTORM=1 -I../../core/include -I../chipset119
+LEFLAGS := -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -mgeneral-regs-only -mstrict-align -march=armv8-a -std=gnu11 -Wall -Wextra -I../hwtest -I../boot
+BELDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,-EB -Wl,--build-id=none -Wl,--gc-sections -Wl,-T,be_link_v50.ld -Wl,-Map,build50/emu68_be_v08.map
+LELDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,--build-id=none -Wl,-T,le_link.ld -Wl,-Map,build50/emu68_pi5_gate_v08.map
+.PHONY: all check regression clean
+all: build50/frf-pi5-emu68-sysinfo-v50.img
+build50:
+	mkdir -p build50
+build50/emu68_be_v50.elf: be_start_v50.S be_payload_v50.c pi5_cia_v50.c native_mainloop_wrap_v50.S native_irq_diag_v50.c aga_runtime_v05.c ../chipset119/bridge.c ../chipset119/mouse.c $(AGA_SOURCE) be_link_v50.ld ../jit/tests/full_unit_capture.S kickstart_capture.S kickstart_live_capture_v08.S full_unit_stubs_v50.c ../jit/jit_address.c jit_sync_v50.c $(DONOR)/src/md5.c $(JIT_OBJS) build50/be_native_context.o build50/ExecutionLoop_pi5.o | build50
+	$(CC) $(BEFLAGS) be_start_v50.S be_payload_v50.c pi5_cia_v50.c native_mainloop_wrap_v50.S native_irq_diag_v50.c aga_runtime_v05.c ../chipset119/bridge.c ../chipset119/mouse.c $(AGA_SOURCE) ../jit/tests/full_unit_capture.S kickstart_capture.S kickstart_live_capture_v08.S full_unit_stubs_v50.c ../jit/jit_address.c jit_sync_v50.c $(DONOR)/src/md5.c $(BELDFLAGS) build50/be_native_context.o build50/ExecutionLoop_pi5.o $(JIT_OBJS) -o $@
+build50/emu68_be_payload_v50.bin: build50/emu68_be_v50.elf pad_be_image.py
+	$(OBJCOPY) -O binary $< build50/emu68_be_unpadded_v50.bin
+	python3 pad_be_image.py build50/emu68_be_v50.elf build50/emu68_be_unpadded_v50.bin $@
+build50/le_start.o: start_v50.S | build50
+	$(CC) $(LEFLAGS) -c $< -o $@
+build50/le_main.o: le_main_v50.c | build50
+	$(CC) $(LEFLAGS) -c $< -o $@
+build50/le_bridge.o: le_be_kick_bridge_v06.S | build50
+	$(CC) $(LEFLAGS) -c $< -o $@
+build50/le_embed.o: embed_v50.S build50/emu68_be_payload_v50.bin | build50
+	$(CC) $(LEFLAGS) -c $< -o $@
+build50/le_display.o: display_emu68_v50.c ../hwtest/display.h | build50
+	$(CC) $(LEFLAGS) -c $< -o $@
+build50/le_runtime.o: ../hwtest/runtime.c | build50
+	$(CC) $(LEFLAGS) -c $< -o $@
+build50/le_uart.o: ../boot/uart.c ../boot/uart.h | build50
+	$(CC) $(LEFLAGS) -c $< -o $@
+LEOBJS := build50/le_start.o build50/le_main.o build50/le_bridge.o build50/le_embed.o build50/le_display.o build50/le_runtime.o build50/le_uart.o build50/le_fdt.o build50/le_sdlog.o
+build50/emu68_pi5_gate_v50.elf: $(LEOBJS) le_link.ld
+	$(CC) $(LEOBJS) $(LELDFLAGS) -o $@
+build50/frf-pi5-emu68-sysinfo-v50.img: build50/emu68_pi5_gate_v50.elf
+	$(OBJCOPY) -O binary $< $@
+check: all
+	$(READELF) -h build50/emu68_be_v50.elf
+	$(READELF) -h build50/emu68_pi5_gate_v50.elf
+	python3 check_v50_forensics.py
+regression:
+	$(MAKE) -C ../jit -j4 test
+clean:
+	rm -rf build50
+
+build50/le_fdt.o: kick_fdt.c kick_fdt.h | build50
+	$(CC) $(LEFLAGS) -c $< -o $@
+
+.PHONY: host-test
+build50/kick_fdt_test.dtb: kick_fdt_test.dts | build50
+	dtc -I dts -O dtb -o $@ $<
+build50/kick_fdt_test: kick_fdt_test.c kick_fdt.c kick_fdt.h | build50
+	cc -O2 -std=c11 -Wall -Wextra -Werror kick_fdt_test.c kick_fdt.c -o $@
+host-test: check build50/kick_fdt_test.dtb build50/kick_fdt_test
+	$(MAKE) -f Makefile.test-abi-v06 test
+	$(MAKE) -f Makefile.test-be-entry-v07 test
+	./build50/kick_fdt_test ./build50/kick_fdt_test.dtb
+	$(MAKE) -f Makefile.kickstart-qemu test
+	$(MAKE) -f Makefile.kickstart-five test
+	$(MAKE) -f Makefile.test-live-v08 test
+
+AGA_SOURCE := $(wildcard ../../core/src/*.c)
+
+build50/le_sdlog.o: pi5_sdlog_v50.c | build50
+	$(CC) $(LEFLAGS) -c $< -o $@
+
+# Preserve Emu68's fixed guest register assignment in its context adapter.
+NATIVE_FIXED_GPRS := -ffixed-x12 -ffixed-x18 -ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 -ffixed-x13 -ffixed-x14 -ffixed-x15 -ffixed-x16 -ffixed-x17 -ffixed-x27 -ffixed-x28 -ffixed-x29
+NATIVE_FIXED_SIMD := -ffixed-q19 -ffixed-q20 -ffixed-q21 -ffixed-q22 -ffixed-q23 -ffixed-q24 -ffixed-q25 -ffixed-q26
+build50/be_native_context.o: be_native_context_v50.c | build50
+	$(CC) $(BEFLAGS) $(NATIVE_FIXED_GPRS) $(NATIVE_FIXED_SIMD) -c $< -o $@
+
+# Original Emu68 ExecutionLoop with cooperative block-level return.
+build50/ExecutionLoop_pi5.o: ExecutionLoop_pi5_v50.c | build50
+	$(CC) $(BEFLAGS) $(NATIVE_FIXED_GPRS) $(NATIVE_FIXED_SIMD) -DPI5_NATIVE_SLICES=1 -c $< -o $@
+
+.PHONY: test-cia
+build50/test_pi5_cia_v50: test_pi5_cia_v50.c pi5_cia_v50.c pi5_cia_v50.h | build50
+	cc -O2 -std=c11 -Wall -Wextra -Werror test_pi5_cia_v50.c pi5_cia_v50.c -o $@
+test-cia: build50/test_pi5_cia_v50
+	./build50/test_pi5_cia_v50
+host-test: test-cia
+
+# Reproduce first Pi5 FAIL9 from the exact native MOVEC translation
+.PHONY: movec-qemu
+movec-qemu:
+	$(MAKE) -f Makefile.test-movec-v45 test
+host-test: movec-qemu
+
+# QEMU native Emu68 CINVA instruction-continuation regression.
+.PHONY: test-cinva-qemu
+test-cinva-qemu:
+	$(MAKE) -f Makefile.test-cinva-v46 test
+host-test: test-cinva-qemu

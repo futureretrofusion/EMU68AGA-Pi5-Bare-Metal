@@ -1,0 +1,16 @@
+CROSS ?= aarch64-linux-gnu-
+CC := $(CROSS)gcc
+QEMU ?= qemu-aarch64_be
+DONOR := ../../../.donors/emu68-aga119
+FLAGS := -O2 -g -mbig-endian -march=armv8-a -std=gnu11 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-unwind-tables -Wall -Wextra -ffunction-sections -fdata-sections
+LD := -nostdlib -nostartfiles -static -no-pie -Wl,-EB -Wl,-e,_start -Wl,--build-id=none -Wl,--gc-sections
+TARGET := build/emu68_moveq_be
+.PHONY: all test clean
+all: $(TARGET)
+$(TARGET): moveq_main.c moveq_capture.S start_moveq.S ../jit_sync.c
+	@mkdir -p build
+	$(CC) $(FLAGS) -I.. -I$(DONOR)/include start_moveq.S moveq_capture.S moveq_main.c ../jit_sync.c $(DONOR)/src/M68k_MOVE.c $(LD) -o $@
+test: $(TARGET)
+	$(QEMU) ./$(TARGET)
+clean:
+	rm -rf build

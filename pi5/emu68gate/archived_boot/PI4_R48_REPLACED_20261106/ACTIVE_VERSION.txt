@@ -1,0 +1,2 @@
+FRF Emu68AGA bare-metal R48 BCM2711 onboard xHCI candidate 2026-11-06
+Pi5 v31 complete boot tree preserved in PI5_BACKUP_2026-11-06_V31

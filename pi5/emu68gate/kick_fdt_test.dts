@@ -1,0 +1,9 @@
+/dts-v1/;
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    chosen {
+        linux,initrd-start = /bits/ 64 <0x0000000001000000>;
+        linux,initrd-end = /bits/ 64 <0x0000000001100000>;
+    };
+};

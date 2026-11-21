@@ -1,0 +1,255 @@
+# FRF Pi 5 - native Emu68 AGA 1.119 AArch64 BIG-ENDIAN JIT hardware gate.
+# Does NOT link E-UAE CPUEMU_6 or touch Pi3/Pi4 sources.
+CROSS ?= /home/fff2025/toolchains/armtc-15.3.rel2/arm-gnu-toolchain-15.3.rel2-x86_64-aarch64_be-none-linux-gnu/bin/aarch64_be-none-linux-gnu-
+BE_CC := $(CROSS)gcc
+LE_CC := /usr/bin/aarch64-linux-gnu-gcc
+BE_OBJCOPY := $(CROSS)objcopy
+LE_OBJCOPY := /usr/bin/aarch64-linux-gnu-objcopy
+READELF := /usr/bin/readelf
+DONOR := ../../.donors/emu68-aga119
+JIT_OBJS := $(filter-out ../jit_pi5_gcc153/build/cache.o ../jit_pi5_gcc153/build/ExecutionLoop.o ../jit_pi5_gcc153/build/M68k_LINEF.o ../jit_pi5_gcc153/build/M68k_Exception.o,$(wildcard ../jit_pi5_gcc153/build/*.o))
+PI5_EXC_V83 := dev_sdlog/buildfix/M68k_Exception_pi5_v83.o
+BEFLAGS := -O3 -g0 -mtune=cortex-a76 -fomit-frame-pointer -mno-outline-atomics -mstrict-align -mbig-endian -march=armv8-a+crc -std=gnu11 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -Wall -Wextra -I$(DONOR)/include -I../jit -DAGA_PISTORM=1 -I../../core/include -I../chipset119
+LEFLAGS := -mlittle-endian -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -mgeneral-regs-only -mstrict-align -march=armv8-a -std=gnu11 -Wall -Wextra -I../hwtest -I../boot
+BELDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,-EB -Wl,--build-id=none -Wl,--gc-sections -Wl,-T,be_link_v61.ld -Wl,-Map,dev_sdlog/buildfix/emu68_be_v112_ciab_timer.map
+LELDFLAGS := -Wl,-EL -nostdlib -nostartfiles -static -no-pie -Wl,--build-id=none -Wl,-T,le_link_v91.ld -Wl,-Map,build112/emu68_pi5_gate_v08.map
+.PHONY: all check regression clean
+all: build112/frf-pi5-emu68-sysinfo-v112-ciab-timer-exter.img verify-le
+build112:
+	mkdir -p build112
+dev_sdlog/buildfix/emu68_be_v112_ciab_timer.elf: dev_sdlog/be_start_v105_write32.S be_payload_v112.c pi5_bus_open_v87.c pi5_aga_sync_mmio_v105.c pi5_cia_v61.c pi5_cia_timers_v98.c pi5_cia_irq_v106.c pi5_ciab_irq_v112.c pi5_aga_irq_exter_v112.c pi5_aga_probe_v106.c pi5_cia_disk_status_v107.c pi5_ciab_control_v108.c pi5_aga_drive_trace_v109.c pi5_blit_clock_v104.c native_mainloop_wrap_v61.S native_irq_diag_v61.c aga_runtime_v05.c ../chipset119/bridge.c ../chipset119/mouse.c $(AGA_SOURCE) be_link_v61.ld ../jit/tests/full_unit_capture.S kickstart_capture.S kickstart_live_capture_v08.S full_unit_stubs_v86.c ../jit/jit_address.c jit_sync_v61.c $(DONOR)/src/md5.c $(DONOR)/src/math/96bit.c $(JIT_OBJS) dev_sdlog/buildfix/be_native_context_v74.o dev_sdlog/buildfix/ExecutionLoop_pi5_v112.o dev_sdlog/buildfix/M68k_LINEF_pi5_v102.o $(PI5_EXC_V83) | build112
+	$(BE_CC) $(BEFLAGS) dev_sdlog/be_start_v105_write32.S be_payload_v112.c pi5_bus_open_v87.c pi5_aga_sync_mmio_v105.c pi5_cia_v61.c pi5_cia_timers_v98.c pi5_cia_irq_v106.c pi5_ciab_irq_v112.c pi5_aga_irq_exter_v112.c pi5_aga_probe_v106.c pi5_cia_disk_status_v107.c pi5_ciab_control_v108.c pi5_aga_drive_trace_v109.c pi5_blit_clock_v104.c native_mainloop_wrap_v61.S native_irq_diag_v61.c aga_runtime_v05.c ../chipset119/bridge.c ../chipset119/mouse.c $(AGA_SOURCE) ../jit/tests/full_unit_capture.S kickstart_capture.S kickstart_live_capture_v08.S full_unit_stubs_v86.c ../jit/jit_address.c jit_sync_v61.c $(DONOR)/src/md5.c $(DONOR)/src/math/96bit.c $(BELDFLAGS) dev_sdlog/buildfix/be_native_context_v74.o dev_sdlog/buildfix/ExecutionLoop_pi5_v112.o dev_sdlog/buildfix/M68k_LINEF_pi5_v102.o $(PI5_EXC_V83) $(JIT_OBJS) -o $@
+build112/emu68_be_payload_v61.bin: dev_sdlog/buildfix/emu68_be_v112_ciab_timer.elf pad_be_image.py
+	$(BE_OBJCOPY) -O binary $< build112/emu68_be_unpadded_v61.bin
+	python3 pad_be_image.py dev_sdlog/buildfix/emu68_be_v112_ciab_timer.elf build112/emu68_be_unpadded_v61.bin $@
+build112/le_start.o: start_v61.S | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build112/le_main.o: le_main_v112.c | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build112/le_bridge.o: le_be_kick_bridge_v105.S | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build112/le_embed.o: embed_v112.S build112/emu68_be_payload_v61.bin | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build112/le_display.o: display_emu68_v112.c ../hwtest/display.h | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build112/le_runtime.o: ../hwtest/runtime.c | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build112/le_uart.o: ../boot/uart.c ../boot/uart.h | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+LEOBJS := build112/le_start.o build112/le_main.o build112/le_bridge.o build112/le_embed.o build112/le_display.o build112/le_runtime.o build112/le_uart.o build112/le_fdt.o build112/le_sdlog.o build112/le_fatlog.o build112/le_ram_fdt.o
+build112/emu68_pi5_gate_v61.elf: $(LEOBJS) le_link_v91.ld
+	$(LE_CC) $(LEOBJS) $(LELDFLAGS) -o $@
+build112/frf-pi5-emu68-sysinfo-v112-ciab-timer-exter.img: build112/emu68_pi5_gate_v61.elf
+	$(LE_OBJCOPY) -O binary $< $@
+check: all
+	$(READELF) -h dev_sdlog/buildfix/emu68_be_v112_ciab_timer.elf
+	$(READELF) -h build112/emu68_pi5_gate_v61.elf
+	python3 check_v61_forensics.py
+regression:
+	$(MAKE) -C ../jit -j4 test
+clean:
+	rm -rf build112
+
+build112/le_fdt.o: kick_fdt.c kick_fdt.h | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+
+.PHONY: host-test
+build112/kick_fdt_test.dtb: kick_fdt_test.dts | build112
+	dtc -I dts -O dtb -o $@ $<
+build112/kick_fdt_test: kick_fdt_test.c kick_fdt.c kick_fdt.h | build112
+	cc -O2 -std=c11 -Wall -Wextra -Werror kick_fdt_test.c kick_fdt.c -o $@
+host-test: check build112/kick_fdt_test.dtb build112/kick_fdt_test
+	$(MAKE) -f Makefile.test-abi-v06 test
+	$(MAKE) -f Makefile.test-be-entry-v07 test
+	./build112/kick_fdt_test ./build112/kick_fdt_test.dtb
+	$(MAKE) -f Makefile.kickstart-qemu test
+	$(MAKE) -f Makefile.kickstart-five test
+	$(MAKE) -f Makefile.test-live-v08 test
+
+AGA_SOURCE := $(wildcard ../../core/src/*.c)
+
+build112/le_sdlog.o: dev_sdlog/pi5_sdlog_native_candidate.c | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+
+# Preserve Emu68's fixed guest register assignment in its context adapter.
+NATIVE_FIXED_GPRS := -ffixed-x12 -ffixed-x18 -ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 -ffixed-x13 -ffixed-x14 -ffixed-x15 -ffixed-x16 -ffixed-x17 -ffixed-x27 -ffixed-x28 -ffixed-x29
+NATIVE_FIXED_SIMD := -ffixed-q19 -ffixed-q20 -ffixed-q21 -ffixed-q22 -ffixed-q23 -ffixed-q24 -ffixed-q25 -ffixed-q26
+dev_sdlog/buildfix/be_native_context_v74.o: be_native_context_v61.c | build112
+	$(BE_CC) $(BEFLAGS) $(NATIVE_FIXED_GPRS) $(NATIVE_FIXED_SIMD) -c $< -o $@
+
+.PHONY: test-cia
+build112/test_pi5_cia_v61: test_pi5_cia_v61.c pi5_cia_v61.c pi5_cia_v61.h | build112
+	cc -O2 -std=c11 -Wall -Wextra -Werror test_pi5_cia_v61.c pi5_cia_v61.c -o $@
+test-cia: build112/test_pi5_cia_v61
+	./build112/test_pi5_cia_v61
+host-test: test-cia
+
+# Reproduce first Pi5 FAIL9 from the exact native MOVEC translation
+.PHONY: movec-qemu
+movec-qemu:
+	$(MAKE) -f Makefile.test-movec-v45 test
+host-test: movec-qemu
+
+# QEMU native Emu68 CINVA instruction-continuation regression.
+.PHONY: test-cinva-qemu
+test-cinva-qemu:
+	$(MAKE) -f Makefile.test-cinva-v46 test
+host-test: test-cinva-qemu
+
+
+# Translate the exact Kickstart $F8027E bus-probe instruction under native
+# EMU68/QEMU, and compare its generated ARM64 store opcode to the trap guard.
+.PHONY: test-memprobe-qemu
+test-memprobe-qemu:
+	$(MAKE) -f Makefile.test-memprobe-v53 test
+host-test: test-memprobe-qemu
+
+# Retain v52 Pi5 clean+invalidate on guest CINV; no donor modifications.
+dev_sdlog/buildfix/M68k_LINEF_pi5_v102.o: M68k_LINEF_pi5_v102.c | build112
+	$(BE_CC) $(BEFLAGS) -I$(DONOR)/src -c $< -o $@
+
+
+# Pure C emulator decoder checked with native host tests.
+.PHONY: bus-decode-test
+build112/test_bus_decoder: pi5_bus_open_v87.c pi5_aga_sync_mmio_v105.c test_pi5_bus_v87.c | build112
+	cc -O2 -std=c11 -Wall -Wextra -Werror -DPI5_BUS_HOST_TEST $^ -o $@
+bus-decode-test: build112/test_bus_decoder
+	./build112/test_bus_decoder
+host-test: bus-decode-test
+.PHONY: probe-loop-qemu
+probe-loop-qemu:
+	$(MAKE) -f Makefile.test-probeloop-v55 test
+host-test: probe-loop-qemu
+
+
+# Immutable SHA-256 fingerprint of the compiled actual AArch64 BE payload.
+# The displayed first64 is NOT claimed to hash the surrounding boot image.
+build112/be_fingerprint_v61.h: build112/emu68_be_payload_v61.bin write_be_fingerprint_v61.py | build112
+	python3 write_be_fingerprint_v61.py $< $@
+build112/le_main.o: build112/be_fingerprint_v61.h
+LEFLAGS += -Ibuild112
+
+build112/le_display.o: build112/be_fingerprint_v61.h
+
+
+# Host test of the exact original Kickstart F80346 BSR/F8041C RTS
+# that writes and restores the return PC. No native SD-side workaround.
+.PHONY: real-bsr-rts-test
+real-bsr-rts-test:
+	$(MAKE) -f Makefile.test-bsr-rts-v59 test
+host-test: real-bsr-rts-test
+
+.PHONY: real-stack-prelude-test
+real-stack-prelude-test:
+	$(MAKE) -f Makefile.test-stack-prelude-v60 test
+host-test: real-stack-prelude-test
+
+# Full 68K probe routine: both true-RAM and 512KiB+synthetic-open-bus models.
+.PHONY: full-rom-probe-test full-rom-openbus-test
+full-rom-probe-test:
+	$(MAKE) -f Makefile.test-full-probe-v60 test
+full-rom-openbus-test:
+	$(MAKE) -f Makefile.test-full-probe-openbus-v60 test
+host-test: full-rom-probe-test full-rom-openbus-test
+
+# v110 native source is compiled by the single explicit rule below.
+
+# Native Pi5 low-VA helper override. Do NOT modify original donor or Pi4 JIT.
+$(PI5_EXC_V83): dev_sdlog/M68k_Exception_pi5_v83.c | build112
+	$(BE_CC) $(BEFLAGS) $(NATIVE_FIXED_SIMD) -c $< -o $@
+
+# v84 actual 68K stack return-word inspection in the mapped 320/256/
+# 192/128 MiB guest Fast RAM, not only 2MiB Chip RAM.
+dev_sdlog/buildfix/ExecutionLoop_pi5_v112.o: ExecutionLoop_pi5_v112.c pi5_rom_path_v111.h pi5_guest_stack_v84.h pi5_rom_frame_v85.h | build112
+	$(BE_CC) $(BEFLAGS) $(NATIVE_FIXED_GPRS) $(NATIVE_FIXED_SIMD) -DPI5_NATIVE_SLICES=1 -c $< -o $@
+
+build112/le_fatlog.o: dev_sdlog/frf_fatlog.c | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build112/le_ram_fdt.o: pi5_ram_fdt_v82.c | build112
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+
+# 94: reject accidental BE compilation of boot firmware frontend.
+verify-le: build112/emu68_pi5_gate_v61.elf
+	@readelf -h $< | grep -q 'little endian' || (echo 'ERROR: LE frontend is not little endian'; exit 1)
+
+.PHONY: test-cia-timers-v98
+test-cia-timers-v98:
+	cc -O2 -std=c11 -Wall -Wextra -Werror pi5_cia_timers_v98.c pi5_cia_irq_v106.c pi5_aga_probe_v106.c pi5_cia_disk_status_v107.c pi5_ciab_control_v108.c pi5_blit_clock_v104.c test_pi5_cia_timers_v98.c pi5_cia_irq_v106.c pi5_aga_probe_v106.c pi5_cia_disk_status_v107.c pi5_ciab_control_v108.c pi5_blit_clock_v104.c -o build112/test_cia_timers_v97
+	./build112/test_cia_timers_v97
+
+.PHONY: test-cia-decode-v98
+test-cia-decode-v98:
+	cc -O2 -std=c11 -Wall -Wextra -Werror -DPI5_CUSTOM_HOST_TEST \
+	   pi5_aga_sync_mmio_v105.c test_pi5_cia_decode_v98.c -o build112/test_cia_decode_v98
+	./build112/test_cia_decode_v98
+
+.PHONY: test-real96
+test-real96: build112
+	$(BE_CC) -static -O2 -mstrict-align -mbig-endian -Wall -Wextra -Werror 		test_pi5_real96_v103.c $(DONOR)/src/math/96bit.c -o build112/test_real96_aarch64_be
+	qemu-aarch64_be ./build112/test_real96_aarch64_be
+
+.PHONY: test-blitter-v105
+test-blitter-v105: build112
+	cc -std=c11 -O2 -Wall -Wextra -Werror pi5_blit_clock_v104.c test_pi5_blit_clock_v104.c -o build112/test_pi5_blit_clock_v104
+	./build112/test_pi5_blit_clock_v104
+
+.PHONY: test-real-chipset-blit-v105
+test-real-chipset-blit-v105: build112
+	cc -std=gnu11 -O2 -I../../core/include -I. test_pi5_blit_chipset_v104.c pi5_blit_clock_v104.c ../../core/src/*.c -lm -o build112/test_pi5_blit_chipset_v104
+	./build112/test_pi5_blit_chipset_v104
+
+.PHONY: test-mmio-wordbus-v105
+test-mmio-wordbus-v105: build112
+	cc -O2 -std=c11 -Wall -Wextra -Werror -DPI5_CUSTOM_HOST_TEST pi5_aga_sync_mmio_v105.c test_pi5_mmio_v105.c -o build112/test_pi5_mmio_v105
+	./build112/test_pi5_mmio_v105
+
+.PHONY: test-original-aga-wordbus-v105
+test-original-aga-wordbus-v105: build112
+	cc -O2 -std=gnu11 -I../../core/include -I. test_pi5_wordbus_chipset_v105.c ../../core/src/*.c -lm -o build112/test_pi5_wordbus_chipset_v105
+	./build112/test_pi5_wordbus_chipset_v105
+
+.PHONY: test-cia-port-irq-v106
+test-cia-port-irq-v106: build112
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../../core/include -I. test_pi5_cia_irq_v106.c pi5_cia_irq_v106.c pi5_cia_timers_v98.c ../../core/src/*.c -lm -o build112/test_pi5_cia_irq_v106
+	./build112/test_pi5_cia_irq_v106
+
+.PHONY: test-cia-disk-sync-v107
+test-cia-disk-sync-v107: build112
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../../core/include -I. \
+	  test_pi5_cia_disk_status_v107.c pi5_cia_disk_status_v107.c \
+	  pi5_cia_v61.c ../chipset119/bridge.c ../chipset119/mouse.c \
+	  ../../core/src/*.c -lm -o build112/test_pi5_cia_disk_status_v107
+	./build112/test_pi5_cia_disk_status_v107
+
+.PHONY: test-ciab-ddrb-v108
+test-ciab-ddrb-v108: build112
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../../core/include -I. \
+	    test_pi5_ciab_control_v108.c pi5_ciab_control_v108.c \
+	    pi5_cia_disk_status_v107.c pi5_aga_probe_v106.c pi5_cia_v61.c \
+	    ../chipset119/bridge.c ../chipset119/mouse.c \
+	    ../../core/src/*.c -lm -o build112/test_pi5_ciab_control_v108
+	./build112/test_pi5_ciab_control_v108
+
+.PHONY: test-drive-trace-v109
+test-drive-trace-v109: build112
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../../core/include -I. \
+	  test_pi5_aga_drive_trace_v109.c pi5_aga_drive_trace_v109.c \
+	  pi5_ciab_control_v108.c pi5_cia_disk_status_v107.c \
+	  pi5_aga_probe_v106.c pi5_cia_v61.c \
+	  ../chipset119/bridge.c ../chipset119/mouse.c \
+	  ../../core/src/*.c -lm -o build112/test_pi5_aga_drive_trace_v109
+	./build112/test_pi5_aga_drive_trace_v109
+
+.PHONY: test-rom-path-v111
+test-rom-path-v111: build112
+	cc -O2 -std=c11 -Wall -Wextra -Werror test_pi5_rom_path_v111.c -o build112/test_pi5_rom_path_v111
+	./build112/test_pi5_rom_path_v111
+
+.PHONY: test-ciab-timer-exter-v112
+test-ciab-timer-exter-v112: build112
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../../core/include -I. \
+	  test_pi5_ciab_irq_v112.c pi5_ciab_irq_v112.c \
+	  pi5_cia_irq_v106.c pi5_cia_timers_v98.c \
+	  pi5_aga_irq_exter_v112.c ../../core/src/*.c -lm \
+	  -o build112/test_pi5_ciab_irq_v112
+	./build112/test_pi5_ciab_irq_v112

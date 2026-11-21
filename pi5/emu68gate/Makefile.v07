@@ -1,0 +1,65 @@
+# FRF Pi 5 - native Emu68 AGA 1.119 AArch64 BIG-ENDIAN JIT hardware gate.
+# Does NOT link E-UAE CPUEMU_6 or touch Pi3/Pi4 sources.
+CROSS ?= aarch64-linux-gnu-
+CC := $(CROSS)gcc
+OBJCOPY := $(CROSS)objcopy
+READELF := $(CROSS)readelf
+DONOR := ../../.donors/emu68-aga119
+JIT_OBJS := $(filter-out ../jit/build/cache.o ../jit/build/ExecutionLoop.o,$(wildcard ../jit/build/*.o))
+BEFLAGS := -O2 -g0 -mbig-endian -march=armv8-a+crc -std=gnu11 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -Wall -Wextra -I$(DONOR)/include -I../jit -DAGA_PISTORM=1 -I../../core/include -I../chipset119
+LEFLAGS := -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -mgeneral-regs-only -march=armv8-a -std=gnu11 -Wall -Wextra -I../hwtest -I../boot
+BELDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,-EB -Wl,--build-id=none -Wl,--gc-sections -Wl,-T,be_link.ld -Wl,-Map,build07/emu68_be_v07.map
+LELDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,--build-id=none -Wl,-T,le_link.ld -Wl,-Map,build07/emu68_pi5_gate_v07.map
+.PHONY: all check regression clean
+all: build07/frf-pi5-emu68-sysinfo-v07.img
+build07:
+	mkdir -p build07
+build07/emu68_be_v07.elf: be_start_v07.S be_payload_v05.c aga_runtime_v05.c ../chipset119/bridge.c ../chipset119/mouse.c $(AGA_SOURCE) be_link.ld ../jit/tests/full_unit_capture.S kickstart_capture.S ../jit/tests/full_unit_stubs.c ../jit/jit_address.c ../jit/jit_sync.c $(DONOR)/src/md5.c $(JIT_OBJS) | build07
+	$(CC) $(BEFLAGS) be_start_v07.S be_payload_v05.c aga_runtime_v05.c ../chipset119/bridge.c ../chipset119/mouse.c $(AGA_SOURCE) ../jit/tests/full_unit_capture.S kickstart_capture.S ../jit/tests/full_unit_stubs.c ../jit/jit_address.c ../jit/jit_sync.c $(DONOR)/src/md5.c $(BELDFLAGS) $(JIT_OBJS) -o $@
+build07/emu68_be_payload_v07.bin: build07/emu68_be_v07.elf pad_be_image.py
+	$(OBJCOPY) -O binary $< build07/emu68_be_unpadded_v07.bin
+	python3 pad_be_image.py build07/emu68_be_v07.elf build07/emu68_be_unpadded_v07.bin $@
+build07/le_start.o: ../hwtest/start.S | build07
+	$(CC) $(LEFLAGS) -c $< -o $@
+build07/le_main.o: le_main_v07.c | build07
+	$(CC) $(LEFLAGS) -c $< -o $@
+build07/le_bridge.o: le_be_kick_bridge_v06.S | build07
+	$(CC) $(LEFLAGS) -c $< -o $@
+build07/le_embed.o: embed_v07.S build07/emu68_be_payload_v07.bin | build07
+	$(CC) $(LEFLAGS) -c $< -o $@
+build07/le_display.o: display_emu68_v07.c ../hwtest/display.h | build07
+	$(CC) $(LEFLAGS) -c $< -o $@
+build07/le_runtime.o: ../hwtest/runtime.c | build07
+	$(CC) $(LEFLAGS) -c $< -o $@
+build07/le_uart.o: ../boot/uart.c ../boot/uart.h | build07
+	$(CC) $(LEFLAGS) -c $< -o $@
+LEOBJS := build07/le_start.o build07/le_main.o build07/le_bridge.o build07/le_embed.o build07/le_display.o build07/le_runtime.o build07/le_uart.o build07/le_fdt.o
+build07/emu68_pi5_gate_v07.elf: $(LEOBJS) le_link.ld
+	$(CC) $(LEOBJS) $(LELDFLAGS) -o $@
+build07/frf-pi5-emu68-sysinfo-v07.img: build07/emu68_pi5_gate_v07.elf
+	$(OBJCOPY) -O binary $< $@
+check: all
+	$(READELF) -h build07/emu68_be_v07.elf
+	$(READELF) -h build07/emu68_pi5_gate_v07.elf
+	python3 check_gate_v07.py
+regression:
+	$(MAKE) -C ../jit -j4 test
+clean:
+	rm -rf build07
+
+build07/le_fdt.o: kick_fdt.c kick_fdt.h | build07
+	$(CC) $(LEFLAGS) -c $< -o $@
+
+.PHONY: host-test
+build07/kick_fdt_test.dtb: kick_fdt_test.dts | build07
+	dtc -I dts -O dtb -o $@ $<
+build07/kick_fdt_test: kick_fdt_test.c kick_fdt.c kick_fdt.h | build07
+	cc -O2 -std=c11 -Wall -Wextra -Werror kick_fdt_test.c kick_fdt.c -o $@
+host-test: check build07/kick_fdt_test.dtb build07/kick_fdt_test
+	$(MAKE) -f Makefile.test-abi-v06 test
+	$(MAKE) -f Makefile.test-be-entry-v07 test
+	./build07/kick_fdt_test ./build07/kick_fdt_test.dtb
+	$(MAKE) -f Makefile.kickstart-qemu test
+	$(MAKE) -f Makefile.kickstart-five test
+
+AGA_SOURCE := $(wildcard ../../core/src/*.c)

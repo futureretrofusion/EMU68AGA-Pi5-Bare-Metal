@@ -1,0 +1,12 @@
+CC ?= cc
+CFLAGS ?= -O2 -g -std=c11 -Wall -Wextra -Werror
+TARGET := build/address_host_test
+.PHONY: all test clean
+all: $(TARGET)
+$(TARGET): address_host_test.c ../jit_address.c ../jit_address.h ../jit_sync.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -I.. address_host_test.c ../jit_address.c -o $@
+test: $(TARGET)
+	./$(TARGET)
+clean:
+	rm -rf build
