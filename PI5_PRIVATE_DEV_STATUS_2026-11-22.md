@@ -115,3 +115,33 @@ The full build + host/QEMU suite passes, including v1.27 FPU, v1.26
 ROM-write and original donor 8,192-unit TLSF regressions.
 Physical Pi 5 boot of v1.28 is NOT YET VERIFIED.
 Full details: pi5/docs/PI5_V128_STACKFRAME_CURSOR_20261122.md
+
+
+## Pi5 v1.29 — SysInfo palette diagnosis + native RP1 USB development
+
+The Pi5 v1.28 successfully launches genuine SysInfo 4.4 via
+the native BE AArch64 EMU68 JIT. Its display colours/pointer
+are incorrect and no real USB mouse is available yet.
+
+The v1.29 diagnostic adds live playfield COLOR0-6, sprite
+COLOR17-19, BPLCON3/4 registers, plus RGB swatches OUTSIDE
+the Amiga graphics picture. It preserves v1.28 AGA and
+native CPU behavior. Original mouse COLOR17 already appears
+to contain red; do not hardcode a colour replacement.
+
+The Pi5 RP1 USB work has two distinct pieces:
+- FDT discovery of RP1's two DWC3 nodes, bounded xHCI
+  capability decoder, HID boot-mouse descriptor parser,
+  all tests PASS. Physical RP1 MMIO/DMA is NOT enabled yet.
+- A coherent byte-oriented LE-to-BE real HID-event mailbox
+  format, host and BE-QEMU PASS, but no live RP1 producer
+  is linked to the EMU68 guest yet.
+
+A separate checkout of GPLv3 Circle at 20bc310 compiled
+its proven Pi5 standalone mouse demo, but it is NOT part
+of the private Emu68 codebase and is NOT a working mouse
+within SysInfo.
+
+Full host/QEMU tests PASS. v1.29 physical Pi5 boot remains
+UNVERIFIED. The working v1.28 image is preserved.
+See pi5/docs/PI5_V129_USB_PALETTE_STATUS_20261122.md.

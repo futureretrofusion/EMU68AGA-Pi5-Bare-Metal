@@ -1,0 +1,24 @@
+/dts-v1/;
+/ {
+  model = "Pi 5 RP1 xHCI offline test fixture";
+  #address-cells = <2>;
+  #size-cells = <2>;
+  chosen { bootargs = ""; };
+  pcie@120000 {
+    compatible = "brcm,bcm2712-pcie";
+    rp1@0 {
+      compatible = "raspberrypi,rp1", "simple-bus";
+      #address-cells = <1>;
+      #size-cells = <1>;
+      usb@200000 {
+        compatible = "snps,dwc3", "snps,dwc3-xhci";
+        reg = <0x00200000 0x00100000>;
+      };
+      usb@300000 {
+        compatible = "snps,dwc3";
+        reg = <0x00300000 0x00100000>;
+      };
+    };
+  };
+  usb@deadbeef { compatible = "snps,dwc3"; };
+};

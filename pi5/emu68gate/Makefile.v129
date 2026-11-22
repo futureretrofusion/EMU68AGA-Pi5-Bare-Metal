@@ -1,0 +1,417 @@
+# FRF Pi 5 - native Emu68 AGA 1.119 AArch64 BIG-ENDIAN JIT hardware gate.
+# Does NOT link E-UAE CPUEMU_6 or touch Pi3/Pi4 sources.
+CROSS ?= /home/fff2025/toolchains/armtc-15.3.rel2/arm-gnu-toolchain-15.3.rel2-x86_64-aarch64_be-none-linux-gnu/bin/aarch64_be-none-linux-gnu-
+BE_CC := $(CROSS)gcc
+LE_CC := /usr/bin/aarch64-linux-gnu-gcc
+BE_OBJCOPY := $(CROSS)objcopy
+LE_OBJCOPY := /usr/bin/aarch64-linux-gnu-objcopy
+READELF := /usr/bin/readelf
+DONOR := ../../.donors/emu68-aga119
+JIT_OBJS := $(filter-out ../jit_pi5_gcc153/build/M68k_Translator.o ../jit_pi5_gcc153/build/cache.o ../jit_pi5_gcc153/build/ExecutionLoop.o ../jit_pi5_gcc153/build/M68k_LINEF.o ../jit_pi5_gcc153/build/M68k_Exception.o,$(wildcard ../jit_pi5_gcc153/build/*.o))
+PI5_EXC_V83 := dev_sdlog/buildfix/M68k_Exception_pi5_v83.o
+BEFLAGS := -O3 -g0 -mtune=cortex-a76 -fomit-frame-pointer -mno-outline-atomics -mstrict-align -mbig-endian -march=armv8-a+crc -std=gnu11 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -Wall -Wextra -I$(DONOR)/include -I../jit -DAGA_PISTORM=1 -I../chipset122/core/include -I../chipset119
+LEFLAGS := -mlittle-endian -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -mgeneral-regs-only -mstrict-align -march=armv8-a -std=gnu11 -Wall -Wextra -I../hwtest -I../boot
+BELDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,-EB -Wl,--build-id=none -Wl,--gc-sections -Wl,-T,be_link_v61.ld -Wl,-Map,dev_sdlog/buildfix/emu68_be_v129_palette.map
+LELDFLAGS := -Wl,-EL -nostdlib -nostartfiles -static -no-pie -Wl,--build-id=none -Wl,-T,le_link_v91.ld -Wl,-Map,build129/emu68_pi5_gate_v08.map
+.PHONY: all check regression clean
+all: build129/frf-pi5-emu68-sysinfo-v129-palette-rp1-discovery.img verify-le
+build129:
+	mkdir -p build129
+dev_sdlog/buildfix/emu68_be_v129_palette.elf: dev_sdlog/be_start_v128_frame.S be_payload_v129.c pi5_bus_open_v87.c pi5_aga_sync_mmio_v126.c pi5_cia_v61.c pi5_cia_timers_v118.c pi5_cia_irq_v106.c pi5_ciab_irq_v112.c pi5_aga_irq_exter_v119.c pi5_aga_probe_v119.c pi5_cia_disk_status_v107.c pi5_ciab_control_v108.c pi5_aga_drive_trace_v119.c pi5_blit_clock_v104.c native_mainloop_wrap_v61.S native_irq_diag_v61.c aga_runtime_v05.c ../chipset119/bridge.c ../chipset119/mouse.c $(AGA_SOURCE) be_link_v61.ld ../jit/tests/full_unit_capture.S kickstart_capture.S kickstart_live_capture_v08.S full_unit_stubs_v86.c ../jit/jit_address.c jit_sync_v61.c $(DONOR)/src/tlsf.c $(DONOR)/src/md5.c $(DONOR)/src/math/96bit.c $(JIT_OBJS) dev_sdlog/buildfix/be_native_context_v74.o dev_sdlog/buildfix/ExecutionLoop_pi5_v128.o dev_sdlog/buildfix/M68k_LINEF_pi5_v127.o $(PI5_EXC_V83) dev_sdlog/buildfix/M68k_Translator_pi5_v127.o | build129
+	$(BE_CC) $(BEFLAGS) dev_sdlog/be_start_v128_frame.S be_payload_v129.c pi5_bus_open_v87.c pi5_aga_sync_mmio_v126.c pi5_cia_v61.c pi5_cia_timers_v118.c pi5_cia_irq_v106.c pi5_ciab_irq_v112.c pi5_aga_irq_exter_v119.c pi5_aga_probe_v119.c pi5_cia_disk_status_v107.c pi5_ciab_control_v108.c pi5_aga_drive_trace_v119.c pi5_blit_clock_v104.c native_mainloop_wrap_v61.S native_irq_diag_v61.c aga_runtime_v05.c ../chipset119/bridge.c ../chipset119/mouse.c $(AGA_SOURCE) ../jit/tests/full_unit_capture.S kickstart_capture.S kickstart_live_capture_v08.S full_unit_stubs_v86.c ../jit/jit_address.c jit_sync_v61.c $(DONOR)/src/tlsf.c $(DONOR)/src/md5.c $(DONOR)/src/math/96bit.c $(BELDFLAGS) dev_sdlog/buildfix/be_native_context_v74.o dev_sdlog/buildfix/ExecutionLoop_pi5_v128.o dev_sdlog/buildfix/M68k_LINEF_pi5_v127.o $(PI5_EXC_V83) dev_sdlog/buildfix/M68k_Translator_pi5_v127.o $(JIT_OBJS) -o $@
+build129/emu68_be_payload_v61.bin: dev_sdlog/buildfix/emu68_be_v129_palette.elf pad_be_image.py
+	$(BE_OBJCOPY) -O binary $< build129/emu68_be_unpadded_v61.bin
+	python3 pad_be_image.py dev_sdlog/buildfix/emu68_be_v129_palette.elf build129/emu68_be_unpadded_v61.bin $@
+build129/le_start.o: start_v61.S | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build129/le_main.o: le_main_v129.c | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build129/le_bridge.o: le_be_kick_bridge_v118.S | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build129/le_embed.o: embed_v129.S build129/emu68_be_payload_v61.bin | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build129/le_display.o: display_emu68_v129.c ../hwtest/display.h | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build129/le_runtime.o: ../hwtest/runtime.c | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build129/le_uart.o: ../boot/uart.c ../boot/uart.h | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+LEOBJS := build129/le_rp1_usb.o build129/le_rp1_fdt.o build129/le_start.o build129/le_main.o build129/le_bridge.o build129/le_embed.o build129/le_display.o build129/le_runtime.o build129/le_uart.o build129/le_fdt.o build129/le_sdlog.o build129/le_fatlog.o build129/le_ram_fdt.o
+build129/emu68_pi5_gate_v61.elf: $(LEOBJS) le_link_v91.ld
+	$(LE_CC) $(LEOBJS) $(LELDFLAGS) -o $@
+build129/frf-pi5-emu68-sysinfo-v129-palette-rp1-discovery.img: build129/emu68_pi5_gate_v61.elf
+	$(LE_OBJCOPY) -O binary $< $@
+check: all
+	$(READELF) -h dev_sdlog/buildfix/emu68_be_v129_palette.elf
+	$(READELF) -h build129/emu68_pi5_gate_v61.elf
+	python3 check_v61_forensics.py
+regression:
+	$(MAKE) -C ../jit -j4 test
+clean:
+	rm -rf build129
+
+build129/le_fdt.o: kick_fdt.c kick_fdt.h | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+
+.PHONY: host-test
+build129/kick_fdt_test.dtb: kick_fdt_test.dts | build129
+	dtc -I dts -O dtb -o $@ $<
+build129/kick_fdt_test: kick_fdt_test.c kick_fdt.c kick_fdt.h | build129
+	cc -O2 -std=c11 -Wall -Wextra -Werror kick_fdt_test.c kick_fdt.c -o $@
+host-test: check build129/kick_fdt_test.dtb build129/kick_fdt_test
+	$(MAKE) -f Makefile.test-abi-v06 test
+	$(MAKE) -f Makefile.test-be-entry-v07 test
+	./build129/kick_fdt_test ./build129/kick_fdt_test.dtb
+	$(MAKE) -f Makefile.kickstart-qemu test
+	$(MAKE) -f Makefile.kickstart-five test
+	$(MAKE) -f Makefile.test-live-v08 test
+
+AGA_SOURCE := $(wildcard ../chipset122/core/src/*.c)
+
+build129/le_sdlog.o: dev_sdlog/pi5_sdlog_native_candidate.c | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+
+# Preserve Emu68's fixed guest register assignment in its context adapter.
+NATIVE_FIXED_GPRS := -ffixed-x12 -ffixed-x18 -ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 -ffixed-x13 -ffixed-x14 -ffixed-x15 -ffixed-x16 -ffixed-x17 -ffixed-x27 -ffixed-x28 -ffixed-x29
+NATIVE_FIXED_SIMD := -ffixed-q19 -ffixed-q20 -ffixed-q21 -ffixed-q22 -ffixed-q23 -ffixed-q24 -ffixed-q25 -ffixed-q26
+dev_sdlog/buildfix/be_native_context_v74.o: be_native_context_v61.c | build129
+	$(BE_CC) $(BEFLAGS) $(NATIVE_FIXED_GPRS) $(NATIVE_FIXED_SIMD) -c $< -o $@
+
+.PHONY: test-cia
+build129/test_pi5_cia_v61: test_pi5_cia_v61.c pi5_cia_v61.c pi5_cia_v61.h | build129
+	cc -O2 -std=c11 -Wall -Wextra -Werror test_pi5_cia_v61.c pi5_cia_v61.c -o $@
+test-cia: build129/test_pi5_cia_v61
+	./build129/test_pi5_cia_v61
+host-test: test-cia
+
+# Reproduce first Pi5 FAIL9 from the exact native MOVEC translation
+.PHONY: movec-qemu
+movec-qemu:
+	$(MAKE) -f Makefile.test-movec-v45 test
+host-test: movec-qemu
+
+# QEMU native Emu68 CINVA instruction-continuation regression.
+.PHONY: test-cinva-qemu
+test-cinva-qemu:
+	$(MAKE) -f Makefile.test-cinva-v46 test
+host-test: test-cinva-qemu
+
+
+# Translate the exact Kickstart $F8027E bus-probe instruction under native
+# EMU68/QEMU, and compare its generated ARM64 store opcode to the trap guard.
+.PHONY: test-memprobe-qemu
+test-memprobe-qemu:
+	$(MAKE) -f Makefile.test-memprobe-v53 test
+host-test: test-memprobe-qemu
+
+# Retain v52 Pi5 clean+invalidate on guest CINV; no donor modifications.
+dev_sdlog/buildfix/M68k_LINEF_pi5_v127.o: M68k_LINEF_pi5_v127.c | build129
+	$(BE_CC) $(BEFLAGS) -I$(DONOR)/src -c $< -o $@
+
+
+# Pure C emulator decoder checked with native host tests.
+.PHONY: bus-decode-test
+build129/test_bus_decoder: pi5_bus_open_v87.c pi5_aga_sync_mmio_v126.c test_pi5_bus_v87.c | build129
+	cc -O2 -std=c11 -Wall -Wextra -Werror -DPI5_BUS_HOST_TEST -DPI5_CUSTOM_HOST_TEST $^ -o $@
+bus-decode-test: build129/test_bus_decoder
+	./build129/test_bus_decoder
+host-test: bus-decode-test
+.PHONY: probe-loop-qemu
+probe-loop-qemu:
+	$(MAKE) -f Makefile.test-probeloop-v55 test
+host-test: probe-loop-qemu
+
+
+# Immutable SHA-256 fingerprint of the compiled actual AArch64 BE payload.
+# The displayed first64 is NOT claimed to hash the surrounding boot image.
+build129/be_fingerprint_v61.h: build129/emu68_be_payload_v61.bin write_be_fingerprint_v61.py | build129
+	python3 write_be_fingerprint_v61.py $< $@
+build129/le_main.o: build129/be_fingerprint_v61.h
+LEFLAGS += -Ibuild129
+
+build129/le_display.o: build129/be_fingerprint_v61.h
+
+
+# Host test of the exact original Kickstart F80346 BSR/F8041C RTS
+# that writes and restores the return PC. No native SD-side workaround.
+.PHONY: real-bsr-rts-test
+real-bsr-rts-test:
+	$(MAKE) -f Makefile.test-bsr-rts-v59 test
+host-test: real-bsr-rts-test
+
+.PHONY: real-stack-prelude-test
+real-stack-prelude-test:
+	$(MAKE) -f Makefile.test-stack-prelude-v60 test
+host-test: real-stack-prelude-test
+
+# Full 68K probe routine: both true-RAM and 512KiB+synthetic-open-bus models.
+.PHONY: full-rom-probe-test full-rom-openbus-test
+full-rom-probe-test:
+	$(MAKE) -f Makefile.test-full-probe-v60 test
+full-rom-openbus-test:
+	$(MAKE) -f Makefile.test-full-probe-openbus-v60 test
+host-test: full-rom-probe-test full-rom-openbus-test
+
+# v110 native source is compiled by the single explicit rule below.
+
+# Native Pi5 low-VA helper override. Do NOT modify original donor or Pi4 JIT.
+$(PI5_EXC_V83): dev_sdlog/M68k_Exception_pi5_v83.c | build129
+	$(BE_CC) $(BEFLAGS) $(NATIVE_FIXED_SIMD) -c $< -o $@
+
+# v84 actual 68K stack return-word inspection in the mapped 320/256/
+# 192/128 MiB guest Fast RAM, not only 2MiB Chip RAM.
+dev_sdlog/buildfix/ExecutionLoop_pi5_v128.o: ExecutionLoop_pi5_v128.c pi5_jit_rx_guard_v115.h pi5_rom_path_v111.h pi5_guest_stack_v84.h pi5_rom_frame_v85.h | build129
+	$(BE_CC) $(BEFLAGS) $(NATIVE_FIXED_GPRS) $(NATIVE_FIXED_SIMD) -DPI5_NATIVE_SLICES=1 -c $< -o $@
+
+build129/le_fatlog.o: dev_sdlog/frf_fatlog.c | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build129/le_ram_fdt.o: pi5_ram_fdt_v82.c | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+
+# 94: reject accidental BE compilation of boot firmware frontend.
+verify-le: build129/emu68_pi5_gate_v61.elf
+	@readelf -h $< | grep -q 'little endian' || (echo 'ERROR: LE frontend is not little endian'; exit 1)
+
+.PHONY: test-cia-timers-v98
+test-cia-timers-v98: | build129
+	cc -O2 -std=c11 -Wall -Wextra -Werror pi5_cia_timers_v118.c test_pi5_cia_timers_v98.c -o build129/test_cia_timers_v98
+	./build129/test_cia_timers_v98
+.PHONY: test-cia-decode-v98
+test-cia-decode-v98:
+	cc -O2 -std=c11 -Wall -Wextra -Werror -DPI5_CUSTOM_HOST_TEST \
+	   pi5_aga_sync_mmio_v126.c test_pi5_cia_decode_v98.c -o build129/test_cia_decode_v98
+	./build129/test_cia_decode_v98
+
+.PHONY: test-real96
+test-real96: build129
+	$(BE_CC) -static -O2 -mstrict-align -mbig-endian -Wall -Wextra -Werror 		test_pi5_real96_v103.c $(DONOR)/src/math/96bit.c -o build129/test_real96_aarch64_be
+	qemu-aarch64_be ./build129/test_real96_aarch64_be
+
+.PHONY: test-blitter-v105
+test-blitter-v105: build129
+	cc -std=c11 -O2 -Wall -Wextra -Werror pi5_blit_clock_v104.c test_pi5_blit_clock_v104.c -o build129/test_pi5_blit_clock_v104
+	./build129/test_pi5_blit_clock_v104
+
+.PHONY: test-real-chipset-blit-v105
+test-real-chipset-blit-v105: build129
+	cc -std=gnu11 -O2 -I../chipset122/core/include -I. test_pi5_blit_chipset_v104.c pi5_blit_clock_v104.c ../chipset122/core/src/*.c -lm -o build129/test_pi5_blit_chipset_v104
+	./build129/test_pi5_blit_chipset_v104
+
+.PHONY: test-mmio-wordbus-v105
+test-mmio-wordbus-v105: build129
+	cc -O2 -std=c11 -Wall -Wextra -Werror -DPI5_CUSTOM_HOST_TEST pi5_aga_sync_mmio_v126.c test_pi5_mmio_v105.c -o build129/test_pi5_mmio_v105
+	./build129/test_pi5_mmio_v105
+
+.PHONY: test-original-aga-wordbus-v105
+test-original-aga-wordbus-v105: build129
+	cc -O2 -std=gnu11 -I../chipset122/core/include -I. test_pi5_wordbus_chipset_v105_aga122.c ../chipset122/core/src/*.c -lm -o build129/test_pi5_wordbus_chipset_v105
+	./build129/test_pi5_wordbus_chipset_v105
+
+.PHONY: test-cia-port-irq-v106
+test-cia-port-irq-v106: build129
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../chipset122/core/include -I. test_pi5_cia_irq_v106_aga122.c pi5_cia_irq_v106.c pi5_cia_timers_v118.c ../chipset122/core/src/*.c -lm -o build129/test_pi5_cia_irq_v106
+	./build129/test_pi5_cia_irq_v106
+
+.PHONY: test-cia-disk-sync-v107
+test-cia-disk-sync-v107: build129
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../chipset122/core/include -I. \
+	  test_pi5_cia_disk_status_v107.c pi5_cia_disk_status_v107.c \
+	  pi5_cia_v61.c ../chipset119/bridge.c ../chipset119/mouse.c \
+	  ../chipset122/core/src/*.c -lm -o build129/test_pi5_cia_disk_status_v107
+	./build129/test_pi5_cia_disk_status_v107
+
+.PHONY: test-ciab-ddrb-v108
+test-ciab-ddrb-v108: build129
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../chipset122/core/include -I. \
+	    test_pi5_ciab_control_v108.c pi5_ciab_control_v108.c \
+	    pi5_cia_disk_status_v107.c pi5_aga_probe_v119.c pi5_cia_v61.c \
+	    ../chipset119/bridge.c ../chipset119/mouse.c \
+	    ../chipset122/core/src/*.c -lm -o build129/test_pi5_ciab_control_v108
+	./build129/test_pi5_ciab_control_v108
+
+.PHONY: test-drive-trace-v109
+test-drive-trace-v109: build129
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../chipset122/core/include -I. \
+	  test_pi5_aga_drive_trace_v109.c pi5_aga_drive_trace_v119.c \
+	  pi5_ciab_control_v108.c pi5_cia_disk_status_v107.c \
+	  pi5_aga_probe_v119.c pi5_cia_v61.c \
+	  ../chipset119/bridge.c ../chipset119/mouse.c \
+	  ../chipset122/core/src/*.c -lm -o build129/test_pi5_aga_drive_trace_v109
+	./build129/test_pi5_aga_drive_trace_v109
+
+.PHONY: test-rom-path-v111
+test-rom-path-v111: build129
+	cc -O2 -std=c11 -Wall -Wextra -Werror test_pi5_rom_path_v111.c -o build129/test_pi5_rom_path_v111
+	./build129/test_pi5_rom_path_v111
+
+.PHONY: test-ciab-timer-exter-v112
+test-ciab-timer-exter-v112: build129
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../chipset122/core/include -I. \
+	  test_pi5_ciab_irq_v112.c pi5_ciab_irq_v112.c \
+	  pi5_cia_irq_v106.c pi5_cia_timers_v118.c \
+	  pi5_aga_irq_exter_v119.c ../chipset122/core/src/*.c -lm \
+	  -o build129/test_pi5_ciab_irq_v112
+	./build129/test_pi5_ciab_irq_v112
+
+.PHONY: test-rx-guard-v115
+build129/test_pi5_rx_guard_v115: test_pi5_rx_guard_v115.c pi5_jit_rx_guard_v115.h | build129
+	cc -std=c11 -O2 -Wall -Wextra -Werror test_pi5_rx_guard_v115.c -o $@
+test-rx-guard-v115: build129/test_pi5_rx_guard_v115
+	./build129/test_pi5_rx_guard_v115
+host-test: test-rx-guard-v115
+
+# Replacement is a Pi5-only copy of pinned upstream translator.
+# The upstream object is excluded to avoid duplicate symbols.
+dev_sdlog/buildfix/M68k_Translator_pi5_v127.o: M68k_Translator_pi5_v127.c | build129
+	$(BE_CC) $(filter-out -DAGA_PISTORM=1,$(BEFLAGS)) $(NATIVE_FIXED_SIMD) -std=gnu23 -c $< -o $@
+
+.PHONY: test-cache-lifecycle-v116
+test-cache-lifecycle-v116:
+	python3 test_pi5_allocator_lifecycle_v116.py
+host-test: test-cache-lifecycle-v116 test-stage-trace-v117
+
+.PHONY: test-stage-trace-v117
+test-stage-trace-v117:
+	python3 test_pi5_stage_trace_v117.py
+
+.PHONY: test-sync-device-v118
+build129/test_sync_device_v118: test_pi5_guest_sync_read_v118.c pi5_aga_sync_mmio_v126.c pi5_guest_sync_read_v118.h | build129
+	cc -std=c11 -O2 -Wall -Wextra -Werror -DPI5_CUSTOM_HOST_TEST test_pi5_guest_sync_read_v118.c pi5_aga_sync_mmio_v126.c -o $@
+build129/test_cia_icr_v118: test_pi5_cia_icr_v118.c pi5_cia_timers_v118.c | build129
+	cc -std=c11 -O2 -Wall -Wextra -Werror test_pi5_cia_icr_v118.c pi5_cia_timers_v118.c -o $@
+build129/test_dskbytr_v118: test_pi5_dskbytr_v118_aga122.c ../chipset119/bridge.c ../chipset119/mouse.c $(AGA_SOURCE) | build129
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I../chipset122/core/include -I. test_pi5_dskbytr_v118_aga122.c ../chipset119/bridge.c ../chipset119/mouse.c ../chipset122/core/src/*.c -lm -o $@
+test-sync-device-v118: build129/test_sync_device_v118 build129/test_cia_icr_v118 build129/test_dskbytr_v118
+	./build129/test_sync_device_v118
+	./build129/test_cia_icr_v118
+	./build129/test_dskbytr_v118
+	python3 test_pi5_device_traps_v118.py
+host-test: test-sync-device-v118
+
+.PHONY: test-cia-mainloop-v120
+test-cia-mainloop-v120: all
+	python3 test_pi5_cia_native_mainloop_v120.py
+host-test: test-cia-mainloop-v120
+
+.PHONY: test-real-jit-v121
+test-real-jit-v121:
+	$(MAKE) -f Makefile.test-f8e-poll-pi5-v121 test
+host-test: test-real-jit-v121
+
+.PHONY: test-native-tlsf-v121
+test-native-tlsf-v121:
+	$(MAKE) -f Makefile.test-f8e-tlsf-pi5-v121 test
+host-test: test-native-tlsf-v121
+
+.PHONY: test-native-image-v121
+test-native-image-v121: all
+	python3 test_pi5_native_tlsf_v121.py
+host-test: test-native-image-v121
+
+.PHONY: test-live-beam-v122
+test-live-beam-v122: | build129
+	cc -std=gnu11 -O2 -Wall -Wextra -I../chipset122/core/include -I. test_pi5_beam_wait_v122.c ../chipset122/core/src/*.c -lm -o build129/test_pi5_beam_wait_v122
+	./build129/test_pi5_beam_wait_v122
+host-test: test-live-beam-v122
+
+.PHONY: test-real-beam-rom-v122
+test-real-beam-rom-v122:
+	$(MAKE) -f Makefile.test-f8e-tlsf-pi5-v122 test
+host-test: test-real-beam-rom-v122
+
+.PHONY: test-live-beam-link-v122
+test-live-beam-link-v122: all
+	python3 test_pi5_live_beam_v122.py
+host-test: test-live-beam-link-v122
+
+.PHONY: test-fault-forensics-v123
+test-fault-forensics-v123: all
+	python3 test_pi5_fault_forensics_v123.py
+host-test: test-fault-forensics-v123
+
+.PHONY: test-romprobe-v124
+test-romprobe-v124: | build129
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I. test_pi5_rom_write_v124.c -o build129/test_pi5_rom_write_v124
+	./build129/test_pi5_rom_write_v124
+host-test: test-romprobe-v124
+
+.PHONY: test-guest-map-v125
+test-guest-map-v125: | build129
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I. test_pi5_guestmap_v125.c -o build129/test_pi5_guestmap_v125
+	./build129/test_pi5_guestmap_v125
+host-test: test-guest-map-v125
+
+.PHONY: test-source-map-integrity-v125
+test-source-map-integrity-v125: all
+	python3 test_pi5_source_trace_v125.py
+host-test: test-source-map-integrity-v125
+
+.PHONY: test-rom-bus-v126
+test-rom-bus-v126: | build129
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I. test_pi5_rom_bus_v126.c -o build129/test_pi5_rom_bus_v126
+	./build129/test_pi5_rom_bus_v126
+host-test: test-rom-bus-v126
+
+.PHONY: test-real-kick-rombus-v126
+test-real-kick-rombus-v126:
+	$(MAKE) -f Makefile.test-kick-rombus-v126 test
+host-test: test-real-kick-rombus-v126
+
+.PHONY: test-rombus-integrity-v126
+test-rombus-integrity-v126: all
+	python3 test_pi5_rom_bus_integration_v126.py
+host-test: test-rombus-integrity-v126
+
+.PHONY: test-fmovem-f81666-nan-v127
+test-fmovem-f81666-nan-v127:
+	$(MAKE) -f Makefile.test-fmovem-f81666-nan-v127-qemu test
+host-test: test-fmovem-f81666-nan-v127
+
+.PHONY: test-fmovem-integrity-v127
+test-fmovem-integrity-v127: all
+	python3 test_pi5_fmovem_integrity_v127.py
+host-test: test-fmovem-integrity-v127
+
+.PHONY: test-guest-stack-even-v128
+test-guest-stack-even-v128: | build129
+	cc -std=gnu11 -O2 -Wall -Wextra -Werror -I. test_pi5_guest_stack_even_v128.c -o build129/test_pi5_guest_stack_even_v128
+	./build129/test_pi5_guest_stack_even_v128
+host-test: test-guest-stack-even-v128
+
+.PHONY: test-cursor-palette-v128 test-integration-v128
+test-cursor-palette-v128: | build129
+	cc -O2 -std=gnu11 -Wall -Wextra -Werror -I../chipset122/core/include test_pi5_cursor_palette_v128.c ../chipset122/core/src/*.c -o build129/test_pi5_cursor_palette_v128
+	./build129/test_pi5_cursor_palette_v128
+test-integration-v128: all
+	python3 test_pi5_v128_integration.py
+host-test: test-cursor-palette-v128 test-integration-v128
+
+# v129: only safe bounded USB discovery is linked. xHCI controller
+# registers are NOT dereferenced, no RP1 DMA is started, and no
+# input is reported until an actual PCIe/xHCI/HID host is integrated.
+build129/le_rp1_usb.o: pi5_rp1_xhci_v129.c pi5_rp1_xhci_v129.h | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+build129/le_rp1_fdt.o: pi5_rp1_fdt_v129.c pi5_rp1_fdt_v129.h | build129
+	$(LE_CC) $(LEFLAGS) -c $< -o $@
+
+.PHONY: test-rp1-usb-v129 test-fb-rgb-v129
+test-rp1-usb-v129: | build129
+	cc -O2 -std=c11 -Wall -Wextra -Werror -I. test_pi5_rp1_xhci_v129.c pi5_rp1_xhci_v129.c -o build129/test_rp1_xhci
+	./build129/test_rp1_xhci
+	dtc -I dts -O dtb -o build129/test_rp1_fdt.dtb pi5_rp1_usb_v129_test.dts
+	cc -O2 -std=c11 -Wall -Wextra -Werror -I. test_pi5_rp1_fdt_v129.c pi5_rp1_fdt_v129.c -o build129/test_rp1_fdt
+	./build129/test_rp1_fdt build129/test_rp1_fdt.dtb
+test-fb-rgb-v129: | build129
+	cc -O2 -std=c11 -Wall -Wextra -Werror -I. test_pi5_fb_rgb_v129.c -o build129/test_fb_rgb
+	./build129/test_fb_rgb
+host-test: test-rp1-usb-v129 test-fb-rgb-v129
+
+.PHONY: test-usb-mouse-wire-v129 test-integrity-v129
+test-usb-mouse-wire-v129: | build129
+	cc -O2 -std=c11 -Wall -Wextra -Werror -I. test_pi5_usb_mouse_transport_v129.c pi5_usb_mouse_transport_v129.c -o build129/test_mouse_wire
+	./build129/test_mouse_wire
+	$(BE_CC) -static -O2 -std=c11 -Wall -Wextra -Werror -I. test_pi5_usb_mouse_transport_v129.c pi5_usb_mouse_transport_v129.c -o build129/test_mouse_wire_be
+	qemu-aarch64_be ./build129/test_mouse_wire_be
+test-integrity-v129: all
+	python3 test_pi5_v129_integrity.py
+host-test: test-usb-mouse-wire-v129 test-integrity-v129
