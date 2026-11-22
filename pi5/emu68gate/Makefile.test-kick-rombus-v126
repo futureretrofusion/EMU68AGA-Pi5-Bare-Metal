@@ -1,0 +1,16 @@
+# Real Emu68 AGA 1.119 translator block execution, under QEMU AArch64 BE.
+CROSS ?= aarch64-linux-gnu-
+CC := $(CROSS)gcc
+QEMU ?= qemu-aarch64_be
+DONOR := ../../.donors/emu68-aga119
+JIT_OBJECTS := $(filter-out ../jit_pi5_gcc153/build/M68k_Translator.o ../jit_pi5_gcc153/build/cache.o ../jit_pi5_gcc153/build/ExecutionLoop.o,$(wildcard ../jit_pi5_gcc153/build/*.o))
+CFLAGS := -O2 -g -mbig-endian -march=armv8-a+crc -mno-outline-atomics -std=gnu11 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-unwind-tables -ffunction-sections -fdata-sections -Wall -Wextra -DPI5_QEMU_HARNESS=1
+LDFLAGS := -nostdlib -nostartfiles -static -no-pie -Wl,-EB -Wl,-e,_start -Wl,--build-id=none -Wl,--gc-sections
+TARGET := build_rombus_pi5_126/emu68_kickstart_f8e_poll_be
+.PHONY: all test
+all: $(TARGET)
+$(TARGET): pi5_rom_bus_v126.h kickstart_rombus_qemu_v126.c ../jit/tests/full_unit_start.S kickstart_live_capture_v08.S full_unit_stubs_v59.c ../jit/jit_address.c ../jit/jit_sync.c dev_sdlog/buildfix/M68k_Translator_pi5_v125.o $(JIT_OBJECTS)
+	@mkdir -p build_rombus_pi5_126
+	$(CC) $(CFLAGS) -I../jit -I$(DONOR)/include ../jit/tests/full_unit_start.S kickstart_live_capture_v08.S kickstart_rombus_qemu_v126.c full_unit_stubs_v59.c ../jit/jit_address.c ../jit/jit_sync.c $(DONOR)/src/tlsf.c $(DONOR)/src/md5.c $(LDFLAGS) dev_sdlog/buildfix/M68k_Translator_pi5_v125.o $(JIT_OBJECTS) -o $@
+test: $(TARGET)
+	$(QEMU) ./$(TARGET)

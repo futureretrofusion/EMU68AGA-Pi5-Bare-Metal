@@ -55,3 +55,17 @@ No commercial Kickstart ROM, ADF/HDF, SD image, BIOS dump, API token,
 password, keyring or unrelated private media is committed.
 The source includes third-party MPL-2.0 material retaining its copyright
 and license notices. Keep this GitHub repository PRIVATE.
+
+
+## v1.26 native ROM-bus correction (host/QEMU verified 2026-11-22)
+
+The latest test kernel is now built by pi5/emu68gate/Makefile.v126.
+Unlike the earlier one-shot ROM-write probe, v1.26 handles precisely decoded
+native byte/word/longword stores to read-only Kickstart windows as physically
+ignored Amiga ROM-bus writes. The original native EMU68 JIT, source map, donor
+TLSF and AGA-Storm 1.122 chipset are retained. Strict decoder 32/32 host
+checks and actual Kickstart F80272 native-QEMU generated store test passed,
+as did the full host suite. This is a hardware-test candidate, NOT proof of
+successful boot on an actual Pi 5. See
+pi5/docs/PI5_V126_ROMBUS_DEV_STATUS_20261122.md for exact registers,
+source, acceptance criteria and safe SD installation guidance.
