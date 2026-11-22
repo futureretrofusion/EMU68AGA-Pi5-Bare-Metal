@@ -1,0 +1,35 @@
+# EMU68AGA Pi5 v1.30 native USB mouse + Active Cooler — LOCAL TEST
+
+**UNVERIFIED on Raspberry Pi5 hardware.** On Studio-Main, combined image builds; whole native JIT regression suite and QEMU input bridge pass. This is *not* proof USB enumeration or GPIO45 control works on the real Pi5.
+
+## ARM hardware architecture
+Circle GPLv3+ little-endian A76 core0: PCIe/RP1 xHCI controller, native mouse, 4KB event FIFO, Active Cooler.
+Native AArch64 big-endian EMU68AGA 68K JIT on A76 core1: original Kickstart + SysInfo + AGA 1.122, with real JOY0DAT/CIAA/POTGOR mapped from the event FIFO. No E-UAE interpreter or Poseidon is involved. Firmware's private ROM+ADF initramfs is not embedded in this image and must remain on SD.
+
+## Native fan
+Pi5 official Active Cooler is powered on the Pi5 four-pin PWM/TACH header. This is RP1 GPIO45 active-low, not the CM4-style EMC2301 I2C controller. Reuse Circle's CCPUThrottle with command line options:
+  gpiofanpin=45 socmaxtemp=55 fast=true
+The fan GPIO is set to ON initially, then Circle Update checks SoC sensor every 4 seconds:
+ >55°C: full ON; <50°C: OFF (5°C hysteresis), intermediate preserves the last setting.
+This is a conservative ON/OFF first stage, not proportional PWM. Missing gpiofanpin=45 aborts the experimental EMU boot rather than running benchmarks without configured cooling. A failed temperature read retains the last fan state. Circle's code runs on LE host core only.
+
+## INSTALL ONLY when Pi5 FAT32 boot card inserted, verified, backed up
+1. Back up original FAT32 config.txt and current v1.29 kernel on Studio-Main. Do not touch Amiga RDB.
+2. Add this binary as a new file on the Pi5 FAT32 boot partition:
+   frf-pi5-emu68-usb-fan-dualcore-v130.img
+3. The [pi5] section in config.txt ONLY needs:
+   kernel=frf-pi5-emu68-usb-fan-dualcore-v130.img
+   kernel_address=0x04000000
+4. Preserve the existing initramfs PRIVATE_FRF_PI5_EMU68_AGA119_SYSINFO_MEDIA.bin at physical 0x01000000; preserve all other Pi3/Pi4/all sections.
+5. Edit existing cmdline.txt without dropping other needed options; add:
+   gpiofanpin=45 socmaxtemp=55 fast=true
+6. Verify SHA256 of copied image, sync and safely unmount before hardware test.
+7. Plug a mouse DIRECTLY into Pi5 USB (avoid hub for initial test).
+8. Expected if hardware works: Circle RP1 host enumerates mouse, secondary native EMU68 boots SysInfo, native overlay HST=3 with USB counter increasing when mouse moves; mouse controls original 68K JOY0DAT/CIAA/POTGOR. Test SysInfo 68K MIPS.
+9. If boot fails, restore [pi5] kernel=frf-pi5-emu68-sysinfo-v129-palette-rp1-discovery.img, kernel_address=0x00080000, and original cmdline.txt; preserve RDB.
+
+## Explicit limitations
+This hybrid image has not been tried on hardware; the firmware high-address boot, RP1 USB host, second CPU PSCI handoff, fan GPIO output and cross-core coherent input all remain physically UNVERIFIED. Circle on/off fan is not firmware's 4-step PWM curve. User's working v1.29 SD card has NOT been modified by building this candidate. The combined binary is for private local owner evaluation, not a public redistribution release: original Circle GPLv3+, GPL2-only AGA bridge and MPL components need a separate compatibility/license review before redistribution.
+
+Circle upstream exact revision 20bc3101116de089a9a6deb6d5d909725cbf26be; source in ~/Downloads/FRF_PI5_CIRCLE_EMU68_DUALCORE_v130.
+Native Pi5 source in ~/Documents/Amiga/AGA-PISTORM-Pi5-dev/pi5/emu68gate.
