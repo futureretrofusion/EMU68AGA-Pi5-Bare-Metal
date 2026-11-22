@@ -69,3 +69,26 @@ as did the full host suite. This is a hardware-test candidate, NOT proof of
 successful boot on an actual Pi 5. See
 pi5/docs/PI5_V126_ROMBUS_DEV_STATUS_20261122.md for exact registers,
 source, acceptance criteria and safe SD installation guidance.
+
+
+## Pi 5 v1.27 FMOVEM helper-call regression correction (hardware test pending)
+
+A real Pi5 v1.26 boot showed an AmigaDOS window before an EL1
+instruction abort at 0x7FF0000000000000. The last recorded JIT
+source was Kickstart F81666 (FMOVEM.X FP0-FP7,-(A5)).
+A native ARM64/QEMU regression that forces the helper pointer into
+caller-saved X4 and eight NaN FP values **segfaults with the original
+v1.26 FPU emitter** but **passes with v1.27**. All 680x0 Dn/An
+registers, PC, eight extended-precision memory results and A5's
+96-byte adjustment are checked.
+
+The native FMOVEM emitter now preserves its live temporary GPRs
+around each 96-bit FPU C-helper call. Its JIT allocation budget is
+768 bytes only for FMOVEM; ordinary instructions retain 256 bytes.
+The unchanged v1.26 ROM-bus, AGA 1.122, native EMU68/TLSF and
+v1.25 forensic mapping are retained.
+
+The complete host/QEMU suite passes. **Actual Pi 5 hardware boot
+of v1.27 has not yet been tested.** See
+pi5/docs/PI5_V127_FMOVEM_FIX_20261122.md for the old/new
+reproducer, build, regression and safe boot-card instructions.
