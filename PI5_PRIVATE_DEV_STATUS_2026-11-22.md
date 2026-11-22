@@ -145,3 +145,18 @@ within SysInfo.
 Full host/QEMU tests PASS. v1.29 physical Pi5 boot remains
 UNVERIFIED. The working v1.28 image is preserved.
 See pi5/docs/PI5_V129_USB_PALETTE_STATUS_20261122.md.
+
+
+## Pi5 v1.31 — REAL mouse/fan hybrid + physical RGB test candidate
+
+The 116.5GB Pi5 SD FAT32 now selects a combined owner-local Circle RP1
+native xHCI USB host, GPIO45 Active Cooler and the original native
+EMU68 AArch64 big-endian JIT/AGA on ARM core1. Source-only v1.31
+restores physically correct red/blue ordering. The 31-case RGB test,
+12,690-event FIFO tests and all existing JIT/AGA/CIA/FPU regression
+tests pass. **Physical Pi5 USB/fan/colour boot still unverified.**
+
+The high-address Circle GPLv3 hybrid binary was installed locally as
+a private hardware test, NOT uploaded or redistributed in GitHub.
+See pi5/docs/PI5_V131_USB_FAN_RGB_HARDWARE_TEST_20261122.md
+for measured SHA256 and safe rollback to v1.29.
