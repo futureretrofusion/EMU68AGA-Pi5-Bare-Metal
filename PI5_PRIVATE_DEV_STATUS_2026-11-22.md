@@ -92,3 +92,26 @@ The complete host/QEMU suite passes. **Actual Pi 5 hardware boot
 of v1.27 has not yet been tested.** See
 pi5/docs/PI5_V127_FMOVEM_FIX_20261122.md for the old/new
 reproducer, build, regression and safe boot-card instructions.
+
+
+## Pi 5 v1.28 — 680x0 return-frame alignment + sprite cursor palette diagnostics
+
+Actual Pi5 v1.27 reached AmigaDOS and 135 AGA frames but stopped at
+native JIT exit6 during the Kickstart F81A72 ROM helper.
+The old diagnostic rejected 32-bit 680x0 stack return frames unless
+A7 was 4-byte aligned. v1.28 correctly accepts any EVEN address and
+reads return words bytewise when A7 mod4==2. The original frame guard
+remains active for genuinely invalid values. Exact saved SP and return
+word are printed before the fatal stop.
+
+The user also expects a RED Amiga mouse cursor. Original AGA pointer
+hardware uses COLOR17-COLOR19, and the core 11-case palette regression
+passes. The Pi5 HUD and the fatal report now show the *actual* live
+COLOR17/18/19 RGB values and BPLCON3/4. We deliberately did NOT
+force the cursor red before confirming why the live palette differs;
+doing that could break Amiga sprite/palette compatibility.
+
+The full build + host/QEMU suite passes, including v1.27 FPU, v1.26
+ROM-write and original donor 8,192-unit TLSF regressions.
+Physical Pi 5 boot of v1.28 is NOT YET VERIFIED.
+Full details: pi5/docs/PI5_V128_STACKFRAME_CURSOR_20261122.md
