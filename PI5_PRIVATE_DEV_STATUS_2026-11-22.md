@@ -160,3 +160,19 @@ The high-address Circle GPLv3 hybrid binary was installed locally as
 a private hardware test, NOT uploaded or redistributed in GitHub.
 See pi5/docs/PI5_V131_USB_FAN_RGB_HARDWARE_TEST_20261122.md
 for measured SHA256 and safe rollback to v1.29.
+
+## Pi5 v1.34 — late-RP1 USB and cooling fan boot diagnostics
+
+Real Pi5 v1.31 combined Circle/EMU68 image gave a BLACK SCREEN.
+Rather than blaming the known-working EMU68 JIT, v1.34 postpones
+Circle PCIe/RP1 init until after HDMI/UART/LED diagnostics start,
+and allocates GPIO45 fan controller only after successful native
+USB setup. Same exact native v1.31 EMU68 BE JIT + AGA payload.
+Includes nine ACT LED boot/error patterns to locate failures.
+Build and byte validation PASS. Physical Pi5 status UNVERIFIED.
+
+Local boot image and separate GPLv3 Circle patch (not distributable
+combined binary) are in Studio-Main Downloads folder
+EMU68AGA_PI5_V134_LATE_RP1_USB_BOOT_DIAG_20261122.
+Card has v1.34 installed with both v1.31 and v1.29 retained.
+See pi5/docs/PI5_V134_LATE_RP1_BOOT_TRACE_20261122.md.
