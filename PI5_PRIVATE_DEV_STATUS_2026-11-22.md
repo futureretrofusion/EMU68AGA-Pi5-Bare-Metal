@@ -176,3 +176,20 @@ combined binary) are in Studio-Main Downloads folder
 EMU68AGA_PI5_V134_LATE_RP1_USB_BOOT_DIAG_20261122.
 Card has v1.34 installed with both v1.31 and v1.29 retained.
 See pi5/docs/PI5_V134_LATE_RP1_BOOT_TRACE_20261122.md.
+
+## Pi5 v1.37 — original Workbench first, Pi4 bare-metal ARM-native USB
+
+This source-only release candidate returns to firmware loading the
+original native Emu68AGA from 0x00080000 with BE JIT @ 0x00400000
+and original AGA chipset. It avoids Circle's black-screen regression.
+
+The working Pi4 FRF native ARM xHCI host was ported for Pi5 RP1 dual
+xHCI BARs, actual FDT onboard PCIe dma-ranges, Aff1 CPU1 and 68K
+JOY0DAT/CIAA/POTGOR FIFO. LE USB worker boot is nonblocking: if RP1
+fails the original Emu68/JIT/Workbench should still run. Noncacheable
+ring + v131 R/B display correction. Fully linked native ARM64 with
+BE ROM/JIT/AGA QEMU and Pi4 xHCI/HID test suite passing; full host
+regressions green, but **hardware success remains unverified**.
+No Pi5 SD card written; the currently inserted card is Pi4 R138.
+Test image SHA256 and rollback described in pi5/docs.
+Fan deferred until physical USB mouse works in Workbench.
