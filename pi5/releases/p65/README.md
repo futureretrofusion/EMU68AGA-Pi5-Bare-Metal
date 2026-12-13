@@ -43,3 +43,20 @@ Supporting chipset, bridge headers, exact P53 adapter static library,
 linker scripts and P57 USB binary are bundled from the private P64 snapshot.
 Original component licences remain applicable. P65 has NOT been installed
 because the Pi5 SD card was not present in Studio during this build.
+
+
+## Independent source rebuild (completed on 14 December 2026)
+
+The private source snapshot was configured, fully compiled, linked and
+converted to an AArch64 big-endian kernel image using the documented
+CMake flags and bundled Pi5 chipset bridge and P53 adapter library.
+Its 5,189,664-byte output differs from the archived P65 hardware
+test image by exactly 64 bytes, in three small regions, due to
+build-dependent header/debug/link metadata. Bit-identical output is
+NOT claimed. The original P65 test artifact with SHA256
+b05325340999814ca59d7f909ab18672f450583c87754aaf12d7eb285a2b8a1e
+remains the only prepared candidate for physical Pi5 installation.
+
+The successful independent build does not prove RTG display speed,
+hardware-native WHDLoad handover, firmware framebuffer correctness
+or boot stability. These await physical test results.
