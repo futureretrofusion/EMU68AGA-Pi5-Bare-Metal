@@ -58,3 +58,20 @@ launch, and tearing. Physical tearing/sharpness are not yet resolved.
 
 An exact readback-verified P64 kernel test image is in \`artifacts/\`.
 P62 is preserved as the SD-card rollback. Pi3/Pi4 and RDB are untouched.
+
+## Source reproduction check (14 December 2026)
+
+A clean out-of-tree AArch64 big-endian rebuild from this source snapshot
+completed successfully using the documented CMake configuration. The
+linker scripts are bundled under emu68/scripts/; both required USB/CIA
+headers are bundled under emu68gate/. The static bridge archive here is
+the exact P53 library used in the original P64 kernel build (SHA-256
+aec12abff5fdbd3953db1c72263c86b18396d74c264caf7ad0b03400ecd60427).
+
+The resulting 5,189,664-byte binary is not bit-identical to the installed
+P64 image: comparison found 67 different bytes clustered in three small
+regions (offsets 122-128, 704-723, and 4,350,368-4,350,408).
+The archived image in artifacts/ is the EXACT SD-verified P64 kernel;
+do not substitute the rebuilt image as a hardware-tested release without
+a separate physical test. The independent rebuild is a SOURCE COMPLETENESS
+check, not a claim of physical Pi 5 functionality.
