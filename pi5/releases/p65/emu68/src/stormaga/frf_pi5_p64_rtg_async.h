@@ -11,7 +11,7 @@
 #define FRF_PI5_P64_RTG_ASYNC_H
 #include "frf_pi5_p51_dirty.h"
 #define FRF_P64_SCAN_BUDGET 4u
-#define FRF_P64_X_BUDGET 256u
+#define FRF_P64_X_BUDGET 512u
 #define FRF_P64_META_BUDGET 128u
 typedef void (*frf_p64_flush_fn)(uintptr_t,unsigned);
 typedef struct {
@@ -174,7 +174,10 @@ static inline int frf_p64_step(frf_p64_rtg_t *s){
        if(changed)++s->changed_rows;
     }
     s->dirty_y=stop;
-    if(stop==s->dh){s->phase=4u;s->y=s->x=0u;}
+    if(stop==s->dh){
+        s->phase=s->changed_rows?4u:6u;
+        s->y=s->x=0u;
+    }
     return 0;
  }
  if(s->phase==4u){
@@ -184,7 +187,12 @@ static inline int frf_p64_step(frf_p64_rtg_t *s){
     }
     const unsigned y=s->y,sy=(uint64_t)y*p->src_h/s->dh;
     if(!c->dirty[y]){
-       s->y++;s->x=0u;
+       /* Scan at most 128 clean rows per iteration; do not waste
+        * 1080 PAL scheduling opportunities on an idle desktop. */
+       unsigned limit=y+128u;
+       if(limit>s->dh)limit=s->dh;
+       while(s->y<limit&&!c->dirty[s->y])s->y++;
+       s->x=0u;
        return 0;
     }
     volatile uint8_t *dst=s->out+(uintptr_t)y*s->pitch;

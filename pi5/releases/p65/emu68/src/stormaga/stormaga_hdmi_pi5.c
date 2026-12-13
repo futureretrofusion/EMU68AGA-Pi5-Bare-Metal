@@ -15,6 +15,7 @@
 #ifdef FRF_PI5_PI4_RTG_BACKEND
 #include "frf_pi5_pi4_rtg_adapter_p38.h"
 #include "frf_pi5_p61_display_owner.h"
+#include "frf_pi5_p65_display_owner.h"
 #include "frf_pi5_vc4shadow_p36.h"
 #include "frf_pi5_p96_cursor_p39.h"
 #include "frf_pi5_p51_dirty.h"
@@ -65,11 +66,21 @@ static const uint8_t *p64_native_fetch(void *ctx,uint64_t guest,unsigned n){
        guest-P64_NATIVE_SOURCE+n>UINT64_C(915200))return NULL;
     return (const uint8_t*)ctx+(guest-P64_NATIVE_SOURCE);
 }
-static unsigned p49_owner;
+/* One atomic pair prevents CPU2 reading a new sequence with the
+ * previous screen-owner byte under concurrent guest mailbox updates.
+ * upper 32 bits = generation, lower 2 bits = owner (1 native/2 RTG). */
+static uint64_t p65_switch_word __attribute__((aligned(8)));
+static frf_p65_owner_t p65_switch;
 static unsigned p53_ena,p53_req;
 void stormaga_hdmi_p53_irq(unsigned ena,unsigned req){p53_ena=ena;p53_req=req;}
 void stormaga_hdmi_p49_owner(unsigned owner){
-    __atomic_store_n(&p49_owner,owner,__ATOMIC_RELEASE);
+    if(owner!=1u && owner!=2u)return;
+    /* CPU0 publishes the original P96 SetSwitch command before its
+     * generation; CPU2 sees a FRESH ownership edge, not a sticky flag
+     * carried over from an earlier game or SysInfo. */
+    const uint64_t prior=__atomic_load_n(&p65_switch_word,__ATOMIC_RELAXED);
+    const uint64_t next=((uint64_t)((uint32_t)(prior>>32u)+1u)<<32u)|owner;
+    __atomic_store_n(&p65_switch_word,next,__ATOMIC_RELEASE);
 }
 static unsigned p39_rtg_logged;
 static unsigned p39_rtg_rendered;
@@ -474,7 +485,7 @@ static void frf_post_repaint_p29(void){
     frf_post_rect_p29(left,top,820u,5u,45u,170u,198u);
     frf_post_rect_p29(left+22u,top+58u,776u,1u,72u,106u,121u);
     stormaga_hdmi_text(left+30u,top+22u,"FUTURE RETRO FUSION");
-    stormaga_hdmi_text(left+30u,top+72u,"EMU68AGA P64 - RASPBERRY PI 5");
+    stormaga_hdmi_text(left+30u,top+72u,"EMU68AGA P65 - RASPBERRY PI 5");
     stormaga_hdmi_text(left+30u,top+106u,"NATIVE EMU68 JIT  +  STORMAGA");
     stormaga_hdmi_text(left+30u,top+138u,"HDMI WIDTH/HEIGHT (HEX)");
     char geom[9];frf_post_hex_p32(hdmi.w,geom);
@@ -606,7 +617,7 @@ static void frf_p40_osd(void){
     frf_p40_text_hex(776u,top+9u,"HVS",p39_hvs_guest?frf_p36_readle32(p39_hvs_guest,0x58u):0u);
     frf_p40_text_hex(969u,top+9u,"ST",p40_diag.status);
 #ifdef FRF_PI5_P44_RTG
-    stormaga_hdmi_text(1130u,top+9u,"P64 RTG");
+    stormaga_hdmi_text(1130u,top+9u,"P65 RTG");
 #elif defined(FRF_PI5_P43_USB_DIAG)
     stormaga_hdmi_text(1130u,top+9u,"P43 P96");
 #else
@@ -729,7 +740,9 @@ void stormaga_hdmi_rtg_diag_p64(unsigned lines){
                   (p64_last_source_w<<16)|p64_last_source_h);
     frf_p40_text_hex(344u,dy+2u,"KBD",p43_usb.detected);
     frf_p40_text_hex(514u,dy+2u,"KEY",p43_usb.accepted);
-    frf_p40_text_hex(684u,dy+2u,"ACK",p43_usb.acks);
+    frf_p40_text_hex(684u,dy+2u,"OWN",
+                         (unsigned)(__atomic_load_n(
+                           &p65_switch_word,__ATOMIC_ACQUIRE)&3u));
     extern volatile uint32_t frf_guest_pc_boundary_v21;
     extern volatile uint32_t frf_cpu_block_sample_seq_v21;
     extern volatile uint32_t frf_irq_entry_seq_v21;
@@ -738,7 +751,8 @@ void stormaga_hdmi_rtg_diag_p64(unsigned lines){
     frf_p40_text_hex(1194u,dy+2u,"IRQ",frf_irq_entry_seq_v21);
     frf_p40_text_hex(1364u,dy+2u,"LINE",lines);
     frf_p40_text_hex(1534u,dy+2u,"PAINT",p64_rtg.committed_frames);
-    frf_p40_text_hex(1704u,dy+2u,"SLOW",p64_slice_us_peak);
+    const uint64_t cmd=__atomic_load_n(&p65_switch_word,__ATOMIC_ACQUIRE);
+    frf_p40_text_hex(1704u,dy+2u,"SWQ",(unsigned)(cmd>>32u));
     arm_flush_cache(hdmi.kva+(uintptr_t)dy*hdmi.pitch,20u*hdmi.pitch);
 #else
     (void)lines;
@@ -760,7 +774,10 @@ int stormaga_hdmi_present_p39(const uint32_t *aga,
     /* Only actual native bitmap evidence authorizes abandoning RTG.
      * On cold boot with no prior P96 surface, native Kickstart is still
      * displayed normally. This changes no JIT, IRQ, disk or USB path. */
-    const unsigned requested=__atomic_load_n(&p49_owner,__ATOMIC_ACQUIRE);
+    const uint64_t switch_snapshot=__atomic_load_n(
+                             &p65_switch_word,__ATOMIC_ACQUIRE);
+    const unsigned sequence=(unsigned)(switch_snapshot>>32u);
+    const unsigned requested=(unsigned)(switch_snapshot&3u);
     const int native=((dmacon&0x0300u)==0x0300u) &&
          (((bplcon&0x7000u)!=0u)||((bplcon&0x0010u)!=0u));
     int choose_native=1;
@@ -780,8 +797,9 @@ int stormaga_hdmi_present_p39(const uint32_t *aga,
         /* SetSwitch requests are INTENT, not proof that the new screen
          * has valid content. P96 -> native and native -> P96 commit only
          * when a valid source exists. */
-        choose_native=frf_p61_choose(&p61_owner,1u,picture,
-                                     native,requested,choose_native);
+        choose_native=(int)frf_p65_choose(&p65_switch,&p61_owner,
+                           1u,picture,native,requested,sequence,
+                           choose_native);
         if(!choose_native){
             /* P96 resume is authoritative. Stop any in-flight AGA
              * video task before touching the same physical framebuffer. */
@@ -843,8 +861,8 @@ int stormaga_hdmi_present_p39(const uint32_t *aga,
         /* P96 descriptor vanished. Do not continue writing a stale
          * P96 in-flight render across native-game mode transition. */
         if(p64_rtg.active)frf_p64_cancel(&p64_rtg);
-        choose_native=frf_p61_choose(&p61_owner,0u,picture,
-                                     native,requested,1u);
+        choose_native=(int)frf_p65_choose(&p65_switch,&p61_owner,
+                           0u,picture,native,requested,sequence,1u);
         if(!choose_native){
             /* Keep the last valid P96 pixels while its display list is
              * absent. Do not clear, recolour or flush the scanout here.
@@ -874,7 +892,9 @@ int stormaga_hdmi_present_p39(const uint32_t *aga,
                 (volatile uint8_t*)(uintptr_t)hdmi.kva,
                 hdmi.depth/8u,hdmi.size,hdmi.w,hdmi.h,
                 hdmi.pitch,hdmi.order,NULL,p64_rtg_flush)){
-                if(picture&&native)frf_p61_commit_native(&p61_owner);
+                if((picture&&native) ||
+                   frf_p65_native_explicit(&p65_switch))
+                   frf_p61_commit_native(&p61_owner);
                 return 0;
             }
         }else return 0; /* coalesce native frames, never block CPU2 */
@@ -885,7 +905,8 @@ int stormaga_hdmi_present_p39(const uint32_t *aga,
             hdmi.size,hdmi.pitch,hdmi.w,hdmi.h,
             hdmi.depth,hdmi.order,aga);
     if(ok)return ok;
-    if(picture && native)frf_p61_commit_native(&p61_owner);
+    if((picture&&native) || frf_p65_native_explicit(&p65_switch))
+        frf_p61_commit_native(&p61_owner);
 #ifdef FRF_PI5_P40_DIAG
     ++p40_diag.native_frames;
     frf_p40_osd();
@@ -896,10 +917,13 @@ int stormaga_hdmi_present_p39(const uint32_t *aga,
     frf_p40_text_hex(180u,2u,"BPL",bplcon);
     frf_p40_text_hex(356u,2u,"ENA",p53_ena);
     frf_p40_text_hex(532u,2u,"REQ",p53_req);
-    frf_p40_text_hex(708u,2u,"OWN",__atomic_load_n(&p49_owner,__ATOMIC_ACQUIRE));
+    frf_p40_text_hex(708u,2u,"OWN",requested);
     frf_p40_text_hex(4u,21u,"VBR",vbr);
     frf_p40_text_hex(180u,21u,"COP",(uint32_t)copper);
     frf_p40_text_hex(356u,21u,"PIC",p39_native_picture(aga));
+    frf_p40_text_hex(532u,21u,"SWQ",sequence);
+    frf_p40_text_hex(708u,21u,"NRQ",p65_switch.native_requests);
+    frf_p40_text_hex(884u,21u,"RRQ",p65_switch.rtg_requests);
 #endif
     arm_flush_cache(hdmi.kva,
          (uint32_t)((uint64_t)hdmi.pitch*hdmi.h));
