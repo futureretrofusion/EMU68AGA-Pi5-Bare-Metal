@@ -1,0 +1,534 @@
+cmake_minimum_required(VERSION 3.14.0)
+project(Emu68 VERSION 1.1.0)
+set(PROJECT_VERSION 1.1.0-beta.2)
+
+option(ENABLE_DISASM "Enable disassembler" OFF)
+option(ENABLE_SWD_68K "Enable optional 68k SWD debug/automation agent (BCM2712)" OFF)
+# P44: Pi5 virtual property-channel endpoint for the unmodified Pi4
+# VideoCore.card. No physical Pi5 mailbox guest-MMIO passthrough.
+option(FRF_PI5_P44_RTG "BCM2712 guest virtual VideoCore P96 mailbox" OFF)
+if(FRF_PI5_P44_RTG)
+    if(NOT FRF_PI5_PI4_RTG_BACKEND)
+        message(FATAL_ERROR "P44 mailbox requires P39 HVS shadow and Pi4 RTG owner")
+    endif()
+    add_compile_definitions(FRF_PI5_P44_RTG=1)
+endif()
+
+# P38 opt-in Pi4-parity sequencing. The P33 production source is unchanged.
+option(FRF_PI5_P43_USB_DIAG
+       "Pi5 P43 seven-second POST + physical RP1 keyboard/CIA path audit" OFF)
+if(FRF_PI5_P43_USB_DIAG)
+    if(NOT FRF_PI5_P40_DIAG)
+        message(FATAL_ERROR "P43 USB audit requires P40 diagnostic overlay")
+    endif()
+    add_compile_definitions(FRF_PI5_P43_USB_DIAG=1)
+endif()
+
+option(FRF_PI5_P40_DIAG
+       "Pi5 P40 visible P96 RTG + VC4-mem diagnostic overlay" OFF)
+if(FRF_PI5_P40_DIAG)
+    if(NOT FRF_PI5_PI4_RTG_BACKEND)
+        message(FATAL_ERROR "P40 diagnostic requires Pi4 RTG backend")
+    endif()
+    add_compile_definitions(FRF_PI5_P40_DIAG=1)
+endif()
+
+option(FRF_PI5_PI4_RTG_BACKEND
+       "P39: Emu68-owned legacy P96 shadow and Pi4 RTG/AGA HDMI compositor" OFF)
+if(FRF_PI5_PI4_RTG_BACKEND)
+    if(NOT FRF_PI5_PI4_BOOT_PARITY)
+        message(FATAL_ERROR "Pi5 P96 backend requires post-relocation boot parity")
+    endif()
+    add_compile_definitions(FRF_PI5_PI4_RTG_BACKEND=1)
+endif()
+
+option(FRF_PI5_PI4_BOOT_PARITY
+       "Initialise Pi5 StormAGA HDMI only after upstream kernel relocation" OFF)
+if(FRF_PI5_PI4_BOOT_PARITY)
+    add_compile_definitions(FRF_PI5_PI4_BOOT_PARITY=1)
+endif()
+
+
+include(cmake/verstring.cmake)
+include(cmake/firmware_download.cmake)
+include(cmake/devicetree.cmake)
+include(cmake/bin2h.cmake)
+
+find_program(GZIP gzip REQUIRED)
+
+get_verstring(VERSTRING)
+get_git_sha(GIT_SHA)
+
+set(CMAKE_C_EXTENSIONS ON)
+if (CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 13.0)
+    set(CMAKE_C_STANDARD 11)
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -include stdbool.h -Dstatic_assert=_Static_assert")
+else()
+    set(CMAKE_C_STANDARD 23)
+endif()
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+set(CMAKE_CXX_EXTENSIONS ON)
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13.0)
+    set(CMAKE_CXX_STANDARD 20)
+else()
+    set(CMAKE_CXX_STANDARD 23)
+endif()
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Preserve flags used by Emu68 m68k and PPC context
+set(CONTEXT_RESERVE_FLAGS 
+    -ffixed-q19 -ffixed-v19 -ffixed-d19
+    -ffixed-q20 -ffixed-v20 -ffixed-d20
+    -ffixed-q21 -ffixed-v21 -ffixed-d21
+    -ffixed-q22 -ffixed-v22 -ffixed-d22
+    -ffixed-q23 -ffixed-v23 -ffixed-d23
+    -ffixed-q24 -ffixed-v24 -ffixed-d24
+    -ffixed-q25 -ffixed-v25 -ffixed-d25
+    -ffixed-q26 -ffixed-v26 -ffixed-d26
+)
+
+set(M68K_FIXED_REGS 
+        "-ffixed-x12 -ffixed-x18 -ffixed-x19 -ffixed-x20 -ffixed-x21 \
+         -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 \
+         -ffixed-x13 -ffixed-x14 -ffixed-x15 -ffixed-x16 -ffixed-x17 \
+         -ffixed-x27 -ffixed-x28 -ffixed-x29")
+
+set(M68K_SAVED_TEMPS
+        "-fcall-saved-x4 -fcall-saved-x5 -fcall-saved-x6 -fcall-saved-x7 \
+         -fcall-saved-x8 -fcall-saved-x9 -fcall-saved-x10 -fcall-saved-x11"
+)
+
+set(SUPPORTED_TARGETS "raspi64" "bcm2712" "pbpro" "rockpro64" "virt")
+set(TARGET "raspi64" CACHE STRING "One of target machines: ${SUPPORTED_TARGETS}")
+set_property(CACHE TARGET PROPERTY STRINGS ${SUPPORTED_TARGETS})
+
+set(SUPPORTED_VARIANTS "none" "pistorm" "pistorm-classic" "stormaga")
+set(VARIANT "none" CACHE STRING "Compilation variant: ${SUPPORTED_VARIANTS}")
+set_property(CACHE VARIANT PROPERTY STRINGS ${SUPPORTED_VARIANTS})
+
+set(ARCH_FILES "")
+set(TARGET_FILES "")
+set(BASE_FILES
+    src/support.c
+    src/tlsf.c
+    src/devicetree.c
+    src/cpp_support.cpp
+    src/HunkLoader.c
+    src/ElfLoader.c
+    src/md5.c
+    src/disasm.c
+    src/findtoken.c
+    src/cache.c
+    src/globals.c
+)
+
+set(EMU68_FILES
+    src/M68k_Translator.c
+    src/M68k_SR.c
+    src/M68k_MULDIV.c
+    src/M68k_MOVE.c
+    src/M68k_EA.c
+    src/M68k_Interpreter.cpp
+    src/M68k_INT_LINE0.cpp
+    src/M68k_INT_LINE4.cpp
+    src/M68k_INT_LINE5.cpp
+    src/M68k_INT_LINE6.cpp
+    src/M68k_INT_LINE7.cpp
+    src/M68k_INT_LINE8.cpp
+    src/M68k_INT_LINE9.cpp
+    src/M68k_INT_LINEA.cpp
+    src/M68k_INT_LINEB.cpp
+    src/M68k_INT_LINEC.cpp
+    src/M68k_INT_LINED.cpp
+    src/M68k_INT_LINEE.cpp
+    src/M68k_INT_LINEF.cpp
+    src/M68k_INT_MOVE.cpp
+    src/M68k_LINE0.c
+    src/M68k_LINE4.c
+    src/M68k_LINE5.c
+    src/M68k_LINE6.c
+    src/M68k_LINE8.c
+    src/M68k_LINE9.c
+    src/M68k_LINEB.c
+    src/M68k_LINEC.c
+    src/M68k_LINED.c
+    src/M68k_LINEE.c
+    src/M68k_LINEF.c
+    src/M68k_Exception.c
+    src/M68k_ExceptionEntry.c
+    src/M68k_CC.c
+    src/ExecutionLoop.c
+    src/TranslatorContext.cpp
+    src/PPC_Translator.cpp
+    src/PPC_ExecutionLoop.cpp
+    src/PPC_TranslatorContext.cpp
+    src/PPC_LoadStore.cpp
+    src/PPC_FPU.cpp
+    src/PPC_SystemInstructions.cpp
+    src/PPC_Arithmetic.cpp
+    src/LRUCache.cpp
+    src/ReturnStack.cpp
+    
+    src/math/__rem_pio2.c
+    src/math/__rem_pio2_large.c
+    src/math/__tan.c
+    src/math/__sin.c
+    src/math/__cos.c
+    src/math/__expo2.c
+    src/math/atan.c
+    src/math/atanh.c
+    src/math/acos.c
+    src/math/asin.c
+    src/math/tan.c
+    src/math/tanh.c
+    src/math/scalbn.c
+    src/math/floor.c
+    src/math/cosh.c
+    src/math/exp.c
+    src/math/exp10.c
+    src/math/exp2.c
+    src/math/expm1.c
+    src/math/log.c
+    src/math/log1p.c
+    src/math/log10.c
+    src/math/log2.c
+    src/math/sinh.c
+    src/math/pow.c
+    src/math/modf.c
+    src/math/sincos.c
+    src/math/sin.c
+    src/math/cos.c
+    src/math/remquo.c
+    src/math/96bit.c
+)
+
+set(OVERLAY_FILES
+    src/overlays/emu68.dts
+    src/overlays/diagnostic.dts
+    src/overlays/unicam.dts
+    src/overlays/emmc.dts
+    src/overlays/sdhc.dts
+    src/overlays/z2ram.dts
+    src/overlays/pal.dts
+    src/overlays/ntsc.dts
+    src/overlays/noscsi.dts
+    src/overlays/logo.dts
+    src/overlays/videocore.dts
+    src/overlays/pistorm.dts
+    src/overlays/slowram.dts
+    src/overlays/swap_df0.dts
+    src/overlays/logger.dts
+    src/overlays/cma.dts
+)
+
+build_devicetree(OVERLAY_FILES)
+
+set_source_files_properties(src/math/96bit.c PROPERTIES COMPILE_FLAGS 
+    "${M68K_SAVED_TEMPS} ${M68K_FIXED_REGS}" ${CONTEXT_RESERVE_FLAGS})
+set_source_files_properties(src/math/__rem_pio2_large.c PROPERTIES COMPILE_FLAGS
+    "-Wno-error=maybe-uninitialized ${M68K_SAVED_TEMPS} ${M68K_FIXED_REGS}" ${CONTEXT_RESERVE_FLAGS})
+set_source_files_properties(src/math/__rem_pio2.c PROPERTIES COMPILE_FLAGS
+    "-Wno-error=maybe-uninitialized ${M68K_SAVED_TEMPS} ${M68K_FIXED_REGS}" ${CONTEXT_RESERVE_FLAGS})
+
+set_source_files_properties(
+    src/M68k_Interpreter.cpp 
+    src/M68k_INT_LINE0.cpp 
+    src/M68k_INT_LINE4.cpp 
+    src/M68k_INT_LINE5.cpp 
+    src/M68k_INT_LINE6.cpp 
+    src/M68k_INT_LINE7.cpp 
+    src/M68k_INT_LINE8.cpp 
+    src/M68k_INT_LINE9.cpp 
+    src/M68k_INT_LINEA.cpp 
+    src/M68k_INT_LINEB.cpp 
+    src/M68k_INT_LINEC.cpp 
+    src/M68k_INT_LINED.cpp 
+    src/M68k_INT_LINEE.cpp 
+    src/M68k_INT_LINEF.cpp 
+    src/M68k_INT_MOVE.cpp 
+    PROPERTIES COMPILE_FLAGS 
+    "${M68K_FIXED_REGS}" ${CONTEXT_RESERVE_FLAGS})
+
+# ExecutionLoop breaks the C ABI for aarch64. All m68k registers are fixed (x13-x29)
+# The temporary arm code and PC are fixed too (x12, x18)
+set_source_files_properties(src/ExecutionLoop.c PROPERTIES COMPILE_FLAGS 
+    "${M68K_FIXED_REGS}" ${CONTEXT_RESERVE_FLAGS})
+
+
+# TODO: PPC need a check which regs need really to be saved here...
+set_source_files_properties(src/PPC_Translator.cpp PROPERTIES COMPILE_FLAGS 
+    "-fcall-used-x4 -fcall-used-x5 -fcall-used-x6 -fcall-used-x7 -fcall-used-x8 \
+     -fcall-used-x9 -fcall-used-x10 -fcall-used-x11 -ffixed-x12 -ffixed-x18  \
+     -ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 \
+     -ffixed-x27 -ffixed-x28 -ffixed-x29" ${CONTEXT_RESERVE_FLAGS})
+
+set_source_files_properties(src/PPC_ExecutionLoop.cpp PROPERTIES COMPILE_FLAGS 
+    "-ffixed-x12 -ffixed-x18  \
+     -ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 \
+     -ffixed-x27 -ffixed-x28 -ffixed-x29" ${CONTEXT_RESERVE_FLAGS})
+
+
+set_source_files_properties(src/LRUCache.cpp PROPERTIES COMPILE_FLAGS 
+    "-ffixed-x12 -ffixed-x18  \
+     -ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 \
+     -ffixed-x27 -ffixed-x28 -ffixed-x29" ${CONTEXT_RESERVE_FLAGS})
+
+# Exception entry may be called from translated code directly so it breaks the C ABI for aarch64. 
+# All m68k registers are fixed (x13-x29)
+# The temporary arm code and PC are fixed too (x12, x18)
+set_source_files_properties(src/M68k_ExceptionEntry.c PROPERTIES COMPILE_FLAGS 
+    "${M68K_SAVED_TEMPS} ${M68K_FIXED_REGS}" ${CONTEXT_RESERVE_FLAGS})
+
+# ExecutionLoop breaks the C ABI for aarch64. All m68k registers are fixed (x13-x29)
+# The temporary arm code and PC are fixed too (x12, x18)
+set_source_files_properties(src/aarch64/vectors.c PROPERTIES COMPILE_FLAGS 
+     "-ffixed-x19 -ffixed-x20 -ffixed-x21 -ffixed-x22 -ffixed-x23 -ffixed-x24 -ffixed-x25 -ffixed-x26 \
+      -ffixed-x27 -ffixed-x28 -ffixed-x29" ${CONTEXT_RESERVE_FLAGS})
+
+if (${TARGET} IN_LIST SUPPORTED_TARGETS)
+    message("-- Selected target machine: ${TARGET}")
+    if(${TARGET} STREQUAL "raspi64")
+        list(APPEND TARGET_FILES src/raspi/start_rpi64.c)
+        list(APPEND TARGET_FILES src/raspi/support_rpi.c)
+        list(APPEND TARGET_FILES src/raspi/topaz.c)
+        download_raspi_firmware()
+        if(${VARIANT} STREQUAL "pistorm" OR ${VARIANT} STREQUAL "pistorm-classic")
+            if(${VARIANT} STREQUAL "pistorm")
+                bin_to_header(${CMAKE_SOURCE_DIR}/firmware/pistorm/firmware_ps16.bin.gz)
+                bin_to_header(${CMAKE_SOURCE_DIR}/firmware/pistorm/firmware_ps32.bin.gz)
+                install(DIRECTORY ${CMAKE_SOURCE_DIR}/firmware/pistorm DESTINATION firmware/)
+            else()
+                install(DIRECTORY ${CMAKE_SOURCE_DIR}/firmware/pistorm-classic DESTINATION firmware/)
+            endif()
+            configure_file(scripts/config_pistorm.txt scripts/config.txt @ONLY)
+            install(FILES ${CMAKE_BINARY_DIR}/Emu68.img.gz DESTINATION . RENAME Emu68-${VARIANT}.gz)
+            install(FILES ${CMAKE_BINARY_DIR}/scripts/config.txt DESTINATION .)
+            install(FILES ${CMAKE_SOURCE_DIR}/documentation/overlays.md DESTINATION overlays/)
+        else()
+            install(FILES ${CMAKE_BINARY_DIR}/Emu68.img.gz DESTINATION .)
+            install(FILES ${CMAKE_SOURCE_DIR}/scripts/config.txt DESTINATION .)
+        endif()
+        add_compile_definitions(RASPI)
+    elseif(${TARGET} STREQUAL "bcm2712")
+        list(APPEND TARGET_FILES
+            src/bcm2712/support_bcm2712.c
+        )
+        include_directories(src/bcm2712)
+        if(${VARIANT} STREQUAL "pistorm")
+            list(APPEND TARGET_FILES
+                src/pistorm/ps_bcm2712_efinix.c
+            )
+            file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/include)
+            bin_to_header(${CMAKE_SOURCE_DIR}/firmware/pistorm/firmware_ps32_bcm2712.bin.gz)
+            configure_file(scripts/config_pistorm.txt scripts/config.txt @ONLY)
+            install(FILES ${CMAKE_BINARY_DIR}/Emu68.img.gz DESTINATION . RENAME Emu68-${TARGET}-${VARIANT}.gz)
+            install(FILES ${CMAKE_BINARY_DIR}/scripts/config.txt DESTINATION .)
+        else()
+            install(FILES ${CMAKE_BINARY_DIR}/Emu68.img.gz DESTINATION .)
+            install(FILES ${CMAKE_SOURCE_DIR}/scripts/config.txt DESTINATION .)
+        endif()
+        add_compile_definitions(RASPI BCM2712)
+        if(ENABLE_SWD_68K)
+            message("-- Enabling optional SWD_68K debug agent")
+            add_compile_definitions(SWD_68K)
+        endif()
+    elseif(${TARGET} STREQUAL "pbpro")
+        list(APPEND TARGET_FILES
+            src/pine64/start_pbpro.c
+            src/pine64/support_pbpro.c
+        )
+        install(FILES ${CMAKE_SOURCE_DIR}/blobs/rk3399-pinebookpro.dtb DESTINATION .)
+        install(FILES ${CMAKE_BINARY_DIR}/Emu68.img.gz DESTINATION .)
+        install(FILES ${CMAKE_SOURCE_DIR}/scripts/extlinux.conf DESTINATION extlinux/)
+    elseif(${TARGET} STREQUAL "virt")
+        list(APPEND TARGET_FILES
+            src/virt/start_virt.c
+            src/virt/support_virt.c
+        )
+        install(FILES ${CMAKE_BINARY_DIR}/Emu68.img.gz DESTINATION .)
+    endif()
+
+    set(TARGET_ARCH "aarch64")
+else()
+    message(FATAL_ERROR "Wrong target machine specified: ${TARGET}")
+endif()
+
+if (${VARIANT} IN_LIST SUPPORTED_VARIANTS)
+    message("-- Selected variant: ${VARIANT}")
+    if(${VARIANT} STREQUAL "stormaga")
+        if(NOT ${TARGET} STREQUAL "bcm2712")
+            message(FATAL_ERROR "StormAGA needs the proven BCM2712 Emu68 target")
+        endif()
+        add_compile_definitions(PISTORM_ANY_MODEL STORMAGA)
+        # Use original proven BCM2712 PiStorm direct-IPL branch on CPU core.
+        # This changes only its compilation flag, NOT its source code.
+        set_source_files_properties(src/ExecutionLoop.c PROPERTIES COMPILE_DEFINITIONS PISTORM)
+
+        include_directories(src/pistorm src/stormaga)
+        list(APPEND BASE_FILES
+            src/stormaga/stormaga_usb_worker_p31.c
+            src/stormaga/ps_stormaga_protocol.c
+            src/stormaga/stormaga_libc.c
+            src/stormaga/stormaga_fan.c
+            src/stormaga/stormaga_pi5_video_blit.c
+            src/stormaga/stormaga_hdmi_pi5.c
+            src/stormaga/stormaga_hdmi_audio_pi5.c
+            src/stormaga/stormaga_cia.c
+            src/stormaga/pi5_cia_v60.c
+            src/stormaga/pi5_cia_timers_v98.c
+            src/stormaga/pi5_cia_irq_v106.c
+            src/boards/z2ram.c
+            src/boards/emu68rom.c
+        )
+    elseif(${VARIANT} STREQUAL "pistorm" OR ${VARIANT} STREQUAL "pistorm-classic")
+        if(${TARGET} STREQUAL "raspi64" OR ${TARGET} STREQUAL "bcm2712")
+            add_compile_definitions(PISTORM_ANY_MODEL)
+            if(${VARIANT} STREQUAL "pistorm")
+                add_compile_definitions(PISTORM)
+                if(${TARGET} STREQUAL "bcm2712")
+                    list(APPEND BASE_FILES
+                        src/pistorm/ps_bcm2712_protocol.c
+                    )
+                else()
+                    list(APPEND BASE_FILES
+                        src/pistorm/ps_protocol.c
+                    )
+                endif()
+            else()
+                if(${TARGET} STREQUAL "bcm2712")
+                    message(FATAL_ERROR "PiStorm Classic variant is only supported on raspi64 target.")
+                endif()
+                add_compile_definitions(PISTORM_CLASSIC)
+                list(APPEND BASE_FILES
+                    src/pistorm/ps_classic_protocol.c
+                    src/pistorm/cpld.c
+                    src/pistorm/libxsvf/xsvf.c
+                    src/pistorm/libxsvf/tap.c
+                    src/pistorm/libxsvf/svf.c
+                    src/pistorm/libxsvf/statename.c
+                    src/pistorm/libxsvf/scan.c
+                    src/pistorm/libxsvf/play.c
+                )
+            endif()
+            include_directories(src/pistorm)
+            list(APPEND BASE_FILES
+                src/boards/z2ram.c
+                src/boards/emu68rom.c
+            )
+        else()
+            message(FATAL_ERROR "PiStorm variants are supported on raspi targets, only.")
+        endif()
+    endif()
+else()
+    message(FATAL_ERROR "Wrong variant selected: ${VARIANT}")
+endif()
+
+list(APPEND ARCH_FILES
+    src/aarch64/start.c
+    src/aarch64/mmu.c
+    src/aarch64/RegisterAllocator64.c
+    src/aarch64/vectors.c
+    src/aarch64/intc.c
+)
+
+set(LINKER_SCRIPT ${CMAKE_SOURCE_DIR}/scripts/ldscript-be64.lds)
+add_link_options(
+    -Wl,--build-id
+    -nostdlib
+    -nostartfiles
+    -nodefaultlibs
+    -static
+    -static-libgcc
+    -Wl,-EB
+    -Wl,-Map,${CMAKE_BINARY_DIR}/Emu68.map
+    -Wl,--format=elf64-bigaarch64
+    -T ${LINKER_SCRIPT}
+)
+
+add_compile_options(
+    -mbig-endian
+    -ffreestanding
+    -O3
+    -march=armv8-a+crc
+    -mtune=cortex-a72
+    -fomit-frame-pointer
+    -fno-exceptions
+    -fno-unwind-tables
+    -fno-asynchronous-unwind-tables
+    -fno-stack-protector
+    -fno-pic
+    -fno-pie
+    -fno-semantic-interposition
+    -falign-functions=32
+    -Wall
+    -Wextra
+    -Werror
+    -ffixed-x12
+    ${CONTEXT_RESERVE_FLAGS}
+)
+
+if (CMAKE_COMPILER_IS_GNUCC AND CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 10.0)
+    add_compile_options(-mno-outline-atomics)
+endif()
+
+add_executable(Emu68.elf
+    ${ARCH_FILES}
+    ${TARGET_FILES}
+    ${BASE_FILES}
+    ${EMU68_FILES}
+)
+
+# Disable exceptions and RTTI for all C++ files
+target_compile_options(Emu68.elf
+  PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti -fno-exceptions>
+)
+
+add_custom_command(
+    TARGET Emu68.elf POST_BUILD
+    COMMAND ${CMAKE_OBJCOPY} -v -O binary "${CMAKE_BINARY_DIR}/Emu68.elf" "${CMAKE_BINARY_DIR}/Emu68.img"
+    COMMAND ${GZIP} -k -f "${CMAKE_BINARY_DIR}/Emu68.img"
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+if(${TARGET} STREQUAL "bcm2712" AND ${VARIANT} STREQUAL "pistorm")
+    add_dependencies(Emu68.elf firmware_ps32_bcm2712.bin.gz_header)
+endif()
+
+add_subdirectory(external)
+
+target_link_libraries(Emu68.elf libdeflate_static)
+if(${VARIANT} STREQUAL "stormaga")
+    set(STORMAGA_ADAPTER_DIR "${CMAKE_SOURCE_DIR}/../stormaga_upstream_adapter"
+        CACHE PATH "External tested StormAGA adapter")
+    if(NOT EXISTS "${STORMAGA_ADAPTER_DIR}/libstormaga_emu68_pi5.a")
+        message(FATAL_ERROR "Missing tested StormAGA adapter library")
+    endif()
+    target_include_directories(Emu68.elf PRIVATE
+        "${STORMAGA_ADAPTER_DIR}"
+        "${CMAKE_SOURCE_DIR}/../chipset119"
+        "${CMAKE_SOURCE_DIR}/../chipset122/core/include")
+    target_link_libraries(Emu68.elf "/home/fff2025/Documents/Amiga/AGA-PISTORM-Pi5-dev/pi5/emu68_p69_cpu3_unified_present_from_p68/p68_adapter/libstormaga_emu68_pi5.a")
+endif()
+
+target_include_directories(Emu68.elf PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/external/capstone/include)
+target_include_directories(Emu68.elf PRIVATE ${CMAKE_BINARY_DIR}/include)
+target_compile_definitions(Emu68.elf PRIVATE 
+    EMU68_VERSION_MAJOR=${CMAKE_PROJECT_VERSION_MAJOR}
+    EMU68_VERSION_MINOR=${CMAKE_PROJECT_VERSION_MINOR}
+)
+
+if(ENABLE_DISASM)
+    target_compile_definitions(Emu68.elf PRIVATE EMU68_ENABLE_DISASM=1)
+    target_link_libraries(Emu68.elf capstone_static)
+endif()
+
+# Before generating the version.h file, check if the patch version is empty and set it to 0 if it is
+if("${CMAKE_PROJECT_VERSION_PATCH}" STREQUAL "")
+    set(EMU68_VERSION_PATCH 0)
+else()
+    set(EMU68_VERSION_PATCH ${CMAKE_PROJECT_VERSION_PATCH})
+endif()
+
+configure_file(include/version.h.in include/version.h @ONLY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/.git/index)

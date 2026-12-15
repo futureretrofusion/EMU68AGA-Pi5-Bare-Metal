@@ -1,0 +1,11 @@
+*.img
+*.elf
+*.bin
+*.rom
+*.hdf
+*.iso
+*.o
+*.a
+/build*/
+*.bak
+*.backup
