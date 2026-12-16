@@ -1,0 +1,25 @@
+{
+  "tag": "pi5-p106-usb-video-experimental-20261217",
+  "release_status": "EXPERIMENTAL_PRE_RELEASE",
+  "kernel_sha256": "9837eed23ba2217b33c83eb33e983f677b459f3f637f9e398b8f75b418351341",
+  "kernel_size": 7049248,
+  "source_sha256": "55341b1a26d63419c951aa2d8da8287223e78cf2482f8fa571a244ca6059d039",
+  "source_size": 30239819,
+  "compiled": true,
+  "offline_tests": "PASS",
+  "P106_physical_keyboard_mouse": "UNVERIFIED",
+  "P102_baseline_keyboard_mouse": "USER_CONFIRMED_WORKING",
+  "P105_mouse_after_joypad_sync": "USER_CONFIRMED_FAIL",
+  "P106_gamepad_to_amiga": "UNVERIFIED_PROBABLY_FAIL",
+  "P106_video_correctness_on_pi5": "UNVERIFIED",
+  "wifi_amiga_side": "USER_REPORTED_WORKING_WIFIPI",
+  "github_visibility": "PUBLIC_REQUESTED",
+  "licences": [
+    "GPL-2.0-only",
+    "MPL-2.0",
+    "MIT",
+    "BSD-3-Clause-like"
+  ],
+  "binary_includes_commercial_rom": false,
+  "corresponding_source_as_release_asset": true
+}
