@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/EMU68AGA_Pi5_README_Banner.svg" alt="EMU68AGA Baremetal Pi5 splash banner" width="100%">
+</p>
+
 # EMU68AGA Pi 5 — PRIVATE DEVELOPMENT SNAPSHOT
 
 STATUS 22 NOVEMBER 2026: EXPERIMENTAL NATIVE EMU68 BIG-ENDIAN AARCH64 JIT
