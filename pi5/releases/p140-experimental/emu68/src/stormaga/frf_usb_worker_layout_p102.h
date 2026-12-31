@@ -1,0 +1,7 @@
+/* P127 source-linked LE worker, ELF-verified layout */
+#ifndef FRF_USB_WORKER_LAYOUT_P102_H
+#define FRF_USB_WORKER_LAYOUT_P102_H
+#define LE_USB_PA_BSS_START UINT64_C(0x02214000)
+#define LE_USB_PA_BSS_END UINT64_C(0x022ce000)
+#define LE_USB_WORKER_BUILD_SIZE UINT32_C(73734)
+#endif
