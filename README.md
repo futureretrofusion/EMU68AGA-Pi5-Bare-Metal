@@ -9,20 +9,27 @@
 It integrates Emu68 and the AGA-Storm (formerly AGA-PiStorm) virtual chipset with our own USB and menu for the Pi 5.
 No Amiga and no PiStorm adapter are needed, and there is no Linux under it.
 
-## Latest version: 1.129-Pi5 P140 (experimental)
+## Latest version: 1.129-Pi5 P141 (experimental)
 
 > **This is an experimental test version.** Expect faults, keep a backup of your SD card and keep your old kernel to go back to.
 > We need people to test it: please
 > [report what works and what does not](https://github.com/futureretrofusion/EMU68AGA-Pi5-Bare-Metal/issues).
 
-**[Download](https://github.com/futureretrofusion/EMU68AGA-Pi5-Bare-Metal/releases/tag/v1.129-Pi5-P140)** | **[Source](pi5/releases/p140-experimental)** | **[Installing](docs/INSTALL_P140.md)** | **[Known issues](KNOWN_ISSUES.md)**
+**[Download](https://github.com/futureretrofusion/EMU68AGA-Pi5-Bare-Metal/releases/tag/v1.129-Pi5-P141)** | **[Source](pi5/releases/p141-experimental)** | **[Installing](docs/INSTALL_P141.md)** | **[Known issues](KNOWN_ISSUES.md)**
 
 | Part | Version |
 |---|---|
-| EMU68AGA Bare Metal (our software) | 1.129-Pi5 P140 |
+| EMU68AGA Bare Metal (our software) | 1.129-Pi5 P141 |
 | Emu68, the processor | **26.0**, by Michal Schulz and contributors |
 | AGA-Storm, the chipset | processor parts of **1.129**, chipset core of 1.122, by Astair86 |
 | PowerPC | from Emu68 26.0, `powerpc.library` 17.15. Off unless you switch it on |
+
+**Fixed since P140**
+
+- **PowerPC with Kickstart 3.1** no longer crashes at start-up (alert 8000 0006). The PowerPC library called an exec function,
+  `NewMinList()`, that Kickstart 3.1 does not have.
+- **`ppc=off` in `cmdline.txt` switches the PowerPC off.** In P140 it switched it **on**, so our advice to use it with
+  Kickstart 3.1 was wrong.
 
 **What is new since P131**
 
@@ -38,7 +45,7 @@ No Amiga and no PiStorm adapter are needed, and there is no Linux under it.
 | Kickstart | PowerPC off (`ppc=off`) | PowerPC on (`ppc=on`) |
 |---|---|---|
 | CaffeineOS 2 MB ROM | Works, this is what we test with | Starts; this is the only ROM we test PowerPC with |
-| Kickstart 3.1 | Use this setting | **Crashes at start-up** (alert 8000 0006, seen in our emulator test of the Pi 3 version) |
+| Kickstart 3.1 | Not tested by us on the Pi 5 | No longer crashes in the emulator test of our Pi 3 version; not confirmed on a real Pi yet |
 | 3.2 and others | Not tested by us | Not tested by us |
 
 You only need PowerPC for WarpOS programs. If an older Kickstart or Workbench crashes, take `ppc=on` out of `cmdline.txt`
@@ -55,12 +62,12 @@ chipset's version is not answered yet, so a check for it can fail.
 - **Use `VideoCore5.card` 1.2 for RTG for now.** That is the driver we test with on the Pi 5.
 - VideoCore 2.0 has one `VideoCore.card` for the Pi 3, 4 and 5. This kernel is prepared for it (its frame interrupt is
   handled), **but it has not been run on a real Pi 5**. Reports are welcome; keep the old driver to go back to.
-- The Workbench opens in the wrong size when one card is used in several Pis? See [Installing](docs/INSTALL_P140.md#one-card-for-several-pis).
+- The Workbench opens in the wrong size when one card is used in several Pis? See [Installing](docs/INSTALL_P141.md#one-card-for-several-pis).
 
 ### Saving the menu's settings
 
 **The Pi 5 version cannot save the menu's settings yet.** They last until you switch off. What must stay is set in
-`config.txt` and `cmdline.txt`. On the Pi 3 (from RC52) and the Pi 4 (RC53) saving works, and there the kernel can be **in any
+`config.txt` and `cmdline.txt`. On the Pi 3 (from RC52) and the Pi 4 (from RC53) saving works, and there the kernel can be **in any
 folder** of the card; it no longer has to be in the root folder.
 
 ### Keys
@@ -81,6 +88,15 @@ F12 alone does not open the menu on the Pi 5 yet.
 - [Raspberry Pi 4](https://github.com/futureretrofusion/EMU68AGA-Pi4-Bare-Metal)
 
 The notes of the first development versions (November 2026) are in [docs/HISTORY_NOVEMBER_2026.md](docs/HISTORY_NOVEMBER_2026.md).
+
+## Contributors and testers
+
+- **Balfourd**: USB testing on the Pi 3 and Pi 4
+- **D Vogel**: AGS bare metal testing
+- **Gennaro gtv3000**: kernel and USB joypad testing
+- **RetroPsyche**: PiStorm and TheA1200 testing
+
+Thank you all for your help with EMU68AGA.
 
 ## Credits and licences
 
